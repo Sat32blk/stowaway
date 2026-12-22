@@ -100,7 +100,7 @@ One list holds every container: the apps Stowaway manages first, then the rest. 
 |---|---|
 | **Sleep** | How it sleeps: *Sleeps after 10 min* or *Sleeps only when told*, *Awake while busy*, its awake hours, and *Kept awake* or *Won't wake when opened* when those are on. Apps Stowaway doesn't manage say *Not managed, always on*. |
 | **Updates** | *Update available* or *Up to date*, and whether auto-update is on (*Auto-update Sun 4:00 AM* at a scheduled restart, *Auto-update when it wakes*, or *Auto-update off*). |
-| **Usage** | The app's CPU (100% = one core) and memory right now. |
+| **Usage** | The app's CPU (100% = one core) and memory right now. Containers with a GPU also show how busy it is, by maker: *Intel GPU*, *NVIDIA GPU* or *AMD GPU*. |
 | **Last opened by** | What opened or woke it last, and when: a device (its network name if your router provides one, otherwise its browser and IP address), Home Assistant, another API client, the Wake button or its awake hours. Not tracked for apps Stowaway doesn't manage, since visits don't pass through it. |
 
 The status label next to the name is the same one dashboards get: **In Use**, **Sleeping in 8 min**, **Idle**, **Sleeping** and so on (see [Status labels](#dashboards-homarr-homepage-dashy-glance-heimdall)). Apps with companion containers have an arrow that opens a list of them, each with its own status, CPU and memory.
@@ -237,6 +237,12 @@ Some apps refuse to open over plain `http://`, with a message like *This applica
 ## Busy apps, Keep awake and awake hours
 
 **Busy detection.** Before putting an app to sleep, Stowaway checks its CPU and network use every few seconds. While either is above the threshold (default 5% CPU or 50 KB/s), the app counts as busy and its countdown restarts. This covers transcoding, library scans, downloads, and people using the app through its own port instead of the link. The app shows **In Use** while it's busy. Change the defaults in **System Settings → General**, or per app under **Settings → Staying awake → Awake while busy** (untick it to ignore activity for that app). CPU is measured like `docker stats`: 100% = one full core. Network use can't be measured for containers on the host network.
+
+**GPU.** A transcode on the GPU uses very little CPU, so for apps with a GPU (their own, or a companion's) Stowaway watches that too, and counts the app as busy while the GPU is above 5%. Change the limit or switch it off per app under **Settings → Staying awake → Awake while using the GPU**; apps without a GPU don't have the setting. The list shows how busy the hardest-working part of the GPU is (3D, video or compute); point at it for details.
+
+- Nothing to set up: Stowaway sees which containers were given a GPU (`/dev/dri`, `--gpus`, the NVIDIA runtime) and reads its use from inside those containers while they're awake.
+- **Intel and AMD** are measured per container. This needs Linux 5.19 or newer and a shell in the image, which nearly all have.
+- **NVIDIA** only reports how busy the whole card is. If several running containers use the same card at once, each shows that figure, marked *shared*, and it keeps all of them awake.
 
 **Keep awake.** **Settings → Sleep → Keep awake** holds the app awake for 1, 4 or 12 hours, or until you release it (**Release** on its panel or in that tab). If it's asleep, it's woken. This survives Stowaway restarts.
 

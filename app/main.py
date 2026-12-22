@@ -46,7 +46,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
 from app.auth import COOKIE, SESSION_DAYS, AuthStore, password_problems, username_problem
-from app import dashsetup, diagnostics, dockerapi, maintenance as maint, netconf, updates
+from app import dashsetup, diagnostics, dockerapi, gpu, maintenance as maint, netconf, updates
 from app.version import REPO_URL, VERSION
 from app.tokens import TokenStore
 from app.savings import LEARN_AFTER_START, Savings, host_info
@@ -136,6 +136,7 @@ def describe(attrs: dict) -> dict:
         "exposed": exposed,
         "nets": netlist,
         "project": labels.get("com.docker.compose.project", ""),
+        "gpus": gpu.types_of(attrs),
         "managed_by": "truenas" if updates.managed_elsewhere(attrs) else None,
     }
 
@@ -168,6 +169,7 @@ class DockerDriver:
 
     def __init__(self):
         self.dk = dockerapi.Docker()
+        self.gpus = gpu.Reader(self.dk)
         self._mv, self._mv_time = {}, 0.0
         self.states: dict[str, str] = {}      # container name -> status, kept current by events
         self.events_live = False
@@ -210,7 +212,9 @@ class DockerDriver:
                         self.states[name] = self.states.pop(old, "unknown")
                     elif action == "destroy":
                         self.states.pop(name, None)
-                    elif action in self.STATE_AFTER:
+                    if action in ("die", "destroy"):
+                        self.gpus.forget(name)
+                    if action in self.STATE_AFTER:
                         # Taken from the event itself, in order: asking Docker here could
                         # return an answer that's already out of date by the time it arrives.
                         self.states[name] = self.STATE_AFTER[action]
@@ -338,6 +342,15 @@ class DockerDriver:
         except Exception:
             return None
 
+    async def gpu(self, name: str):
+        """GPU use of a running container (see gpu.Reader.use); None if it has no GPU."""
+        infos = {d["name"]: d for d in await self.list()}
+        types = (infos.get(name) or {}).get("gpus")
+        if not types:
+            return None
+        peers = [n for n, d in infos.items() if n != name and d["status"] == "running" and "nvidia" in d["gpus"]]
+        return await self.gpus.use(name, types, peers)
+
     async def macvlans(self):
         """Docker networks the host can't reach directly: {name: {driver, parent, subnet}}."""
         now = time.time()
@@ -359,16 +372,16 @@ class DemoDriver:
     """In-memory stand-in so the dashboard can be tried without Docker."""
 
     def __init__(self):
-        def c(name, image, status, project, published=None, exposed=None, mode="bridge", macvlan_ip=None):
+        def c(name, image, status, project, published=None, exposed=None, mode="bridge", macvlan_ip=None, gpus=()):
             published = published or {}
             nets = ([{"name": "lan_macvlan", "ip": macvlan_ip}] if macvlan_ip
                     else [{"name": f"{project or name}_default", "ip": "172.18.0.%d" % (len(name) + 1)}])
             return {"name": name, "image": image, "status": status, "network_mode": mode,
                     "published": published, "exposed": sorted(set(exposed or []) | set(published)),
-                    "nets": nets, "project": project}
+                    "nets": nets, "project": project, "gpus": list(gpus)}
         self.state = {x["name"]: x for x in [
             c("whoami", "traefik/whoami", "exited", "stowaway", exposed=[80]),
-            c("jellyfin", "jellyfin/jellyfin", "running", "jellyfin", {8096: 8096}, [8096, 8920]),
+            c("jellyfin", "jellyfin/jellyfin", "running", "jellyfin", {8096: 8096}, [8096, 8920], gpus=["intel"]),
             c("code-server", "lscr.io/linuxserver/code-server", "exited", "code", exposed=[8443], macvlan_ip="192.168.1.60"),
             c("grafana", "grafana/grafana", "exited", "monitoring", {3000: 3000}),
             c("homarr", "ghcr.io/homarr-labs/homarr", "running", "homarr", {7575: 7575}),
@@ -377,8 +390,9 @@ class DemoDriver:
             c("broken-app", "example/broken", "exited", "", {8080: 8080}),
             c("tdarr", "ghcr.io/haveagitgat/tdarr", "exited", "tdarr", {8265: 8265}, [8265, 8266]),
             c("tdarr-node-cpu", "ghcr.io/haveagitgat/tdarr_node", "exited", "tdarr"),
-            c("tdarr-node-intel", "ghcr.io/haveagitgat/tdarr_node", "exited", "tdarr"),
-            c("tdarr-node-nvidia", "ghcr.io/haveagitgat/tdarr_node", "exited", "tdarr"),
+            c("tdarr-node-intel", "ghcr.io/haveagitgat/tdarr_node", "exited", "tdarr", gpus=["intel"]),
+            c("tdarr-node-nvidia", "ghcr.io/haveagitgat/tdarr_node", "exited", "tdarr", gpus=["nvidia"]),
+            c("ollama", "ollama/ollama", "running", "", {11434: 11434}, gpus=["nvidia"]),
         ]}
 
     async def status(self, name):
@@ -484,6 +498,13 @@ class DemoDriver:
         mem_mb = {"jellyfin": 780, "grafana": 190, "code-server": 410, "whoami": 12}.get(name, 150)
         return {"cpu": cpu, "system": sysc, "ncpu": 4, "mem": mem_mb * 1024 * 1024,
                 "net": None if self.state[name]["network_mode"] == "host" else net}
+
+    async def gpu(self, name):
+        pct, part = {"jellyfin": (23.4, "video"), "tdarr-node-intel": (61.0, "video"),
+                     "tdarr-node-nvidia": (38.0, "video")}.get(name, (0.0, None))
+        return [{"type": t, "label": gpu.LABELS[t], "pct": pct, "part": part, "shared": False, "note": None,
+                 "mem": 812 if t == "nvidia" else None, "name": "NVIDIA GeForce GTX 1660" if t == "nvidia" else ""}
+                for t in self.state[name]["gpus"]] or None
 
 
 driver = DemoDriver() if DEMO else DockerDriver()
@@ -703,6 +724,9 @@ class Service:
         self.busy_check = bool(cfg.get("busy_check", True))
         self.busy_cpu = float(cfg["busy_cpu"]) if cfg.get("busy_cpu") not in (None, "") else None
         self.busy_net = float(cfg["busy_net"]) if cfg.get("busy_net") not in (None, "") else None
+        # Only means something for containers with a GPU; the settings window shows it for those.
+        self.gpu_check = bool(cfg.get("gpu_check", True))
+        self.busy_gpu = float(cfg["busy_gpu"]) if cfg.get("busy_gpu") not in (None, "") else None
         self.awake_hours = [dict(w) for w in cfg.get("awake_hours") or []]
         ka = cfg.get("keep_awake")
         self.keep_awake = "forever" if ka == "forever" else (float(ka) if ka else None)
@@ -746,6 +770,10 @@ class Service:
             cfg["busy_cpu"] = self.busy_cpu
         if self.busy_net is not None:
             cfg["busy_net"] = self.busy_net
+        if not self.gpu_check:
+            cfg["gpu_check"] = False
+        if self.busy_gpu is not None:
+            cfg["busy_gpu"] = self.busy_gpu
         if self.awake_hours:
             cfg["awake_hours"] = self.awake_hours
         if self.keep_awake:
@@ -1460,12 +1488,35 @@ def thresholds(svc: Service):
     return cpu, net
 
 
+GPU_BUSY = 5.0       # percent of the GPU above which a container counts as busy, unless its settings say otherwise
+
+
+async def gpu_use(name: str):
+    """GPU use of a running container, one entry per maker, or None if it has no GPU."""
+    try:
+        return await asyncio.wait_for(driver.gpu(name), 20)
+    except Exception as e:
+        log.debug("GPU use of %s: %s", name, e or type(e).__name__)
+        return None
+
+
+def gpu_busiest(use, limit: float) -> str | None:
+    """"35% Intel GPU" when any of a container's GPUs is at least that busy."""
+    top = max((g for g in use or [] if g["pct"] is not None), key=lambda g: g["pct"], default=None)
+    return f"{top['pct']:.0f}% {top['label']} GPU".replace("  ", " ") if top and top["pct"] >= max(limit, 0.1) else None
+
+
+def gpu_limit(svc: Service | None) -> float:
+    return svc.busy_gpu if svc and svc.busy_gpu is not None else GPU_BUSY
+
+
 async def sample_activity(svc: Service, now: float):
     cur = await driver.stats(svc.container)
     if not cur:
         svc.stats, svc.sample, svc.busy_now = None, None, False
         svc.comp_stats = {}
         return
+    gpus = await gpu_use(svc.container)        # (asks nothing for containers without one)
     cur["t"] = now
     prev, svc.sample = svc.sample, cur
     if not prev or cur["t"] <= prev["t"]:
@@ -1477,12 +1528,13 @@ async def sample_activity(svc: Service, now: float):
         net = max(0.0, (cur["net"] - prev["net"]) / (cur["t"] - prev["t"]) / 1024)
     mem_mb = cur["mem"] / 1048576 if cur.get("mem") is not None else None
     svc.stats = {"cpu": round(cpu, 1), "net": None if net is None else round(net, 1),
-                 "mem": None if mem_mb is None else round(mem_mb)}
+                 "mem": None if mem_mb is None else round(mem_mb), "gpu": gpus}
     log.debug("%s: CPU %.1f%%, network %s, memory %s MB, idle %ds of %ds", svc.name, cpu,
               "n/a" if net is None else f"{net:.1f} KB/s", svc.stats["mem"],
               now - max(svc.last_activity, svc.last_busy), svc.idle_timeout)
     cpu_t, net_t = thresholds(svc)
     busy = cpu >= cpu_t or (net is not None and net >= net_t)
+    gpu_busy = gpu_busiest(gpus, gpu_limit(svc)) is not None
     # Companions count too: tdarr's server is quiet while its nodes transcode.
     total_cpu, total_mem, busy_by = cpu, mem_mb, None
     for c in svc.companions:
@@ -1490,6 +1542,7 @@ async def sample_activity(svc: Service, now: float):
         if not cc:
             svc.comp_samples.pop(c, None)
             continue
+        cgpu = await gpu_use(c)
         cc["t"] = now
         cp, svc.comp_samples[c] = svc.comp_samples.get(c), cc
         if not cp or cc["t"] <= cp["t"]:
@@ -1503,17 +1556,22 @@ async def sample_activity(svc: Service, now: float):
         if cc.get("mem") is not None and total_mem is not None:
             total_mem += cc["mem"] / 1048576
         svc.comp_stats[c] = {"cpu": round(ccpu, 1),
-                             "mem": None if cc.get("mem") is None else round(cc["mem"] / 1048576)}
+                             "mem": None if cc.get("mem") is None else round(cc["mem"] / 1048576), "gpu": cgpu}
         if ccpu >= cpu_t or (cnet is not None and cnet >= net_t):
             busy, busy_by = True, busy_by or f"{c} ({ccpu:.0f}% CPU)"
+        cg = gpu_busiest(cgpu, gpu_limit(svc))
+        if cg:
+            gpu_busy = True
+            if svc.gpu_check:
+                busy_by = busy_by or f"{c} ({cg})"
     if svc.companions:
         svc.stats["cpu_total"] = round(total_cpu, 1)
         svc.stats["busy_by"] = busy_by
-    svc.busy_now = svc.busy_check and busy
+    svc.busy_now = (svc.busy_check and busy) or (svc.gpu_check and gpu_busy)
     if svc.busy_now:
         svc.last_busy = now
     # Learn what the app (with its companions) uses when idle: that's what sleeping it saves.
-    if not busy and svc.active == 0 and svc.running_since and now - svc.running_since > LEARN_AFTER_START:
+    if not busy and not gpu_busy and svc.active == 0 and svc.running_since and now - svc.running_since > LEARN_AFTER_START:
         savings.learn(svc.name, total_cpu, total_mem)
 
 
@@ -1527,6 +1585,8 @@ def activity_api(svc: Service) -> dict:
         "busy": svc.busy_now,
         "busy_cpu_effective": cpu_t,
         "busy_net_effective": net_t,
+        "gpu_check": svc.gpu_check,
+        "busy_gpu_effective": gpu_limit(svc),
         "forced": reason,
         "forced_until": until,
         "next_awake": next_window(svc, now) if svc.awake_hours else None,
@@ -1560,7 +1620,7 @@ def usage_of(name: str):
     """Latest CPU (% of one core) and memory (MB) of a running container, or None."""
     svc = reg.by_container(name)
     if svc:
-        return {"cpu": svc.stats["cpu"], "mem": svc.stats.get("mem")} if svc.stats else None
+        return {k: svc.stats.get(k) for k in ("cpu", "mem", "gpu")} if svc.stats else None
     owner = reg.companion_of(name)
     if owner:
         return owner.comp_stats.get(name)
@@ -1586,6 +1646,7 @@ async def usage_tick():
                 cur = await asyncio.wait_for(driver.stats(name), 15)
                 if not cur:
                     return
+                gpus = await gpu_use(name)
                 cur["t"] = time.time()
                 prev, _usage_prev[name] = _usage_prev.get(name), cur
                 if not prev or cur["t"] <= prev["t"]:
@@ -1593,7 +1654,7 @@ async def usage_tick():
                 dsys = cur["system"] - prev["system"]
                 cpu = max(0.0, (cur["cpu"] - prev["cpu"]) / dsys * cur["ncpu"] * 100) if dsys > 0 else 0.0
                 USAGE[name] = {"cpu": round(cpu, 1),
-                               "mem": None if cur.get("mem") is None else round(cur["mem"] / 1048576)}
+                               "mem": None if cur.get("mem") is None else round(cur["mem"] / 1048576), "gpu": gpus}
     await asyncio.gather(*(one(n) for n in names))
     for gone in set(USAGE) - set(names):
         USAGE.pop(gone, None)
@@ -2158,6 +2219,7 @@ def app_status(svc: "Service") -> dict:
         "busy": svc.busy_now,
         "cpu": (svc.stats or {}).get("cpu"),
         "memory_mb": (svc.stats or {}).get("mem"),
+        "gpu": gpu_brief((svc.stats or {}).get("gpu")),
         "eta": eta,
         "error": svc.error if state == "failed" else None,
         "update": svc.update_progress if state == "updating" else None,
@@ -2170,6 +2232,11 @@ def app_status(svc: "Service") -> dict:
         "last_open": opened_brief(opened.get(svc.name)),
         **indicator(kind, sleeps_in),
     }
+
+
+def gpu_brief(use) -> list:
+    """GPU use for the API: [{"type": "intel", "percent": 23.4, "shared": false}]."""
+    return [{"type": g["type"], "percent": g["pct"], "shared": g["shared"]} for g in use or []]
 
 
 async def container_status(name: str):
@@ -2191,7 +2258,7 @@ async def container_status(name: str):
     use = (usage_of(name) or {}) if running else {}
     return {"name": name, "container": name, "controlled": False, "state": "running" if running else "stopped",
             "running": running, "summary": summary, "wake_blocked": False, "maintenance": m,
-            "cpu": use.get("cpu"), "memory_mb": use.get("mem"), "mode": "schedule",
+            "cpu": use.get("cpu"), "memory_mb": use.get("mem"), "gpu": gpu_brief(use.get("gpu")), "mode": "schedule",
             "mode_text": ("Not managed · restarts " + re.sub(r"^(Daily|Monthly)", lambda x: x.group(1).lower(), m["schedule"]))
             if m.get("schedule") else "Not managed",
             **indicator("updating" if m["running"] else "running" if running else "stopped")}
@@ -2221,10 +2288,14 @@ async def busy_reason(name: str, svc: Service | None):
     if not a:
         return None
     t0 = time.time()
+    await gpu_use(name)
     await asyncio.sleep(5)
     b = await driver.stats(name)
     if not b:
         return None
+    g = gpu_busiest(await gpu_use(name), gpu_limit(svc)) if not svc or svc.gpu_check else None
+    if g:
+        return f"busy: using {g}"
     dsys = b["system"] - a["system"]
     cpu = max(0.0, (b["cpu"] - a["cpu"]) / dsys * b["ncpu"] * 100) if dsys > 0 else 0.0
     net = None
@@ -2794,6 +2865,8 @@ class ServiceIn(BaseModel):
     busy_check: bool | None = None
     busy_cpu: float | None = None
     busy_net: float | None = None
+    gpu_check: bool | None = None
+    busy_gpu: float | None = None
     awake_hours: list[dict] | None = None
     companions: list[str] | None = None
 
@@ -3234,6 +3307,11 @@ async def put_settings(body: SettingsIn):
     return await get_settings()
 
 
+def check_gpu_limit(limit):
+    if limit is not None and not 0 < limit <= 100:
+        raise HTTPException(400, "the GPU limit must be above 0 and at most 100 percent")
+
+
 @admin.post("/api/services", status_code=201)
 async def add_service(body: ServiceIn):
     name = (body.name or body.container or "").strip()
@@ -3248,6 +3326,7 @@ async def add_service(body: ServiceIn):
     if reg.companion_of(body.container or name):
         raise HTTPException(409, f"'{name}' is a companion of '{reg.companion_of(body.container or name).name}'; remove it there first")
     await check_companions(body.companions, body.container or name)
+    check_gpu_limit(body.busy_gpu)
     body.awake_hours = check_activity(body.busy_cpu, body.busy_net, body.awake_hours)
     svc = Service(name, body.model_dump(exclude_none=True))
     svc.status = await driver.status(svc.container)
@@ -3274,6 +3353,7 @@ async def update_service(name: str, body: ServiceIn):
         raise HTTPException(400, "open mode must be 'proxy' or 'direct'")
     if changes.get("update_every") is not None and not 0 <= changes["update_every"] <= 720:
         raise HTTPException(400, "update check interval must be between 0 and 720 hours")
+    check_gpu_limit(changes.get("busy_gpu"))
     if "awake_hours" in changes or "busy_cpu" in changes or "busy_net" in changes:
         cleaned = check_activity(changes.get("busy_cpu"), changes.get("busy_net"), changes.get("awake_hours"))
         if "awake_hours" in changes:
@@ -4423,6 +4503,9 @@ async def build_report(private: bool = True) -> str:
         w(f"HTTPS error: {listeners.https_error}")
 
     section(f"Apps under Stowaway ({len(reg.services)})")
+    info_gpus = {}
+    with contextlib.suppress(Exception):
+        info_gpus = {d["name"]: d.get("gpus") for d in await driver.list()}
     for svc in reg.services.values():
         reason, until = forced(svc, now)
         w(f"[{svc.name}] container={svc.container} status={svc.status} transition={svc.transition}")
@@ -4430,6 +4513,7 @@ async def build_report(private: bool = True) -> str:
           f"{'(macvlan)' if svc.via_macvlan else ''} open_mode={svc.open_mode} https link={svc.https_link} hosts={svc.hosts}")
         w(f"  idle timeout {svc.idle_timeout}s, last used {fmt_secs(now - svc.last_activity)} ago, "
           f"in use {svc.active}, busy={svc.busy_now} stats={svc.stats}")
+        w(f"  gpu={(info_gpus.get(svc.container) or 'none')} gpu check={svc.gpu_check} limit={gpu_limit(svc)}%")
         w(f"  busy check={svc.busy_check} thresholds={thresholds(svc)} keep awake={svc.keep_awake} "
           f"forced={reason} awake hours={svc.awake_hours}")
         w(f"  updates on wake={svc.update_on_wake} every {svc.update_every}h; last check "

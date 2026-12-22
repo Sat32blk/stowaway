@@ -394,6 +394,8 @@ pre.snip { margin: 0; padding: 12px 14px; border-radius: 10px; font-size: 12px; 
 .ubar { height: 5px; border-radius: 99px; background: var(--soft); overflow: hidden; margin-top: -4px; }
 .ubar i { display: block; height: 100%; border-radius: 99px; background: var(--accent); transition: width .6s ease; }
 .ubar.mem i { background: #14b8a6; }
+.ubar.gpu i { background: #a855f7; }
+.use-row small { font-weight: 400; color: var(--muted); }
 .opened { display: flex; align-items: center; gap: 8px; font-weight: 650; overflow-wrap: anywhere; }
 .opened svg { width: 16px; height: 16px; flex: none; }
 .opened-sub { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
@@ -638,6 +640,12 @@ label.short { max-width: 300px; }
                 <input name="busy_net" type="number" min="0" step="1"></label>
             </div>
             <p class="hint" id="busyHint" style="margin:0"></p>
+          </div>
+          <div class="box" id="gpuBox" hidden>
+            <label class="checkline"><input type="checkbox" name="gpu_check"> Awake while using the GPU</label>
+            <label id="gpuRow" class="short">GPU above <small>percent; empty = 5</small>
+              <input name="busy_gpu" type="number" min="0.5" max="100" step="0.5" placeholder="5"></label>
+            <p class="hint" id="gpuHint" style="margin:0"></p>
           </div>
           <p class="hint" id="busyOff" style="margin:0" hidden>Busy checks only matter when it sleeps automatically (Sleep tab).</p>
           <div class="box">
@@ -1035,6 +1043,7 @@ function busyReason(s) {
   const parts = [];
   if (s.stats.cpu >= s.busy_cpu_effective) parts.push(s.stats.cpu + '% CPU');
   if (s.stats.net != null && s.stats.net >= s.busy_net_effective) parts.push(fmtRate(s.stats.net));
+  if (s.gpu_check) (s.stats.gpu || []).forEach(g => { if (g.pct != null && g.pct >= s.busy_gpu_effective) parts.push(`${g.pct}% ${gpuName(g)}`); });
   return parts.join(' · ') || 'active';
 }
 
@@ -1166,16 +1175,32 @@ function updateChips(u, managed) {
   else b = chip('off', IC.auto, 'Auto-update off');
   return a + b;
 }
-function usageHtml(u, state) {
+const GPU_LABEL = { intel: 'Intel GPU', nvidia: 'NVIDIA GPU', amd: 'AMD GPU', other: 'GPU' };
+function gpuName(g) { return GPU_LABEL[g.type || g] || 'GPU'; }
+function gpuTitle(g) {
+  if (g.pct == null) return g.note ? `Its use can't be read: ${g.note}` : 'Measuring…';
+  return [g.name, `${g.pct}% busy${g.part ? ` (${g.part})` : ''}`, g.mem ? `${fmtMB(g.mem)} of video memory` : null,
+    g.shared ? 'other containers use this GPU too, so this is the figure for the whole card' : null].filter(Boolean).join(' · ');
+}
+/* One line per GPU the container has, by maker. Containers without a GPU get none. */
+function gpuHtml(gpus, use, why) {
+  return (gpus || []).map((t, i) => {
+    const g = (use || [])[i];
+    if (why) return `<div class="use-row off"><span>${gpuName(t)}</span><b>${why}</b></div><div class="ubar gpu"><i style="width:0"></i></div>`;
+    if (!g || g.pct == null) return `<div class="use-row off" title="${esc(gpuTitle(g || {}))}"><span>${gpuName(g || t)}</span><b>${g && g.note ? 'unknown' : '–'}</b></div><div class="ubar gpu"><i style="width:0"></i></div>`;
+    return `<div class="use-row" title="${esc(gpuTitle(g))}"><span>${gpuName(g)}${g.shared ? ' <small>shared</small>' : ''}</span><b>${g.pct}%</b></div><div class="ubar gpu" title="${esc(gpuTitle(g))}"><i style="width:${Math.max(Math.min(100, g.pct), g.pct > 0 ? 1.5 : 0)}%"></i></div>`;
+  }).join('');
+}
+function usageHtml(u, state, gpus) {
   if (!u) {
     const why = state === 'sleeping' ? 'asleep' : state === 'stopped' ? 'stopped' : '–';
     return `<div class="use-row off"><span>CPU</span><b>${why}</b></div><div class="ubar"><i style="width:0"></i></div>
-      <div class="use-row off"><span>Memory</span><b>${why}</b></div><div class="ubar mem"><i style="width:0"></i></div>`;
+      <div class="use-row off"><span>Memory</span><b>${why}</b></div><div class="ubar mem"><i style="width:0"></i></div>` + gpuHtml(gpus, null, why);
   }
   const cpuPct = Math.min(100, u.cpu / Math.max(1, hostInfo.ncpu));
   const memPct = u.mem != null && hostInfo.mem_mb ? Math.min(100, u.mem / hostInfo.mem_mb * 100) : 0;
   return `<div class="use-row"><span>CPU</span><b>${u.cpu}%</b></div><div class="ubar" title="${cpuPct.toFixed(1)}% of the whole CPU"><i style="width:${Math.max(cpuPct, u.cpu > 0 ? 1.5 : 0)}%"></i></div>
-    <div class="use-row"><span>Memory</span><b>${fmtMB(u.mem)}</b></div><div class="ubar mem" title="${memPct.toFixed(1)}% of RAM"><i style="width:${Math.max(memPct, u.mem ? 1.5 : 0)}%"></i></div>`;
+    <div class="use-row"><span>Memory</span><b>${fmtMB(u.mem)}</b></div><div class="ubar mem" title="${memPct.toFixed(1)}% of RAM"><i style="width:${Math.max(memPct, u.mem ? 1.5 : 0)}%"></i></div>` + gpuHtml(gpus, u.gpu);
 }
 function unmanagedLink(c) {
   if (c.network_mode === 'host') return null;
@@ -1237,12 +1262,13 @@ function svcPanel(s, c) {
   const sl = [];
   sl.push(s.idle_timeout > 0 ? chip('', IC.timer, `Sleeps after ${fmtMins(s.idle_timeout)}`) : chip('', IC.moon, 'Sleeps only when told'));
   if (s.idle_timeout > 0 && s.busy_check !== false) sl.push(chip('', IC.busy, 'Awake while busy'));
+  else if (s.idle_timeout > 0 && s.gpu_check && gpusFor(c, s.companions).length) sl.push(chip('', IC.busy, 'Awake while using the GPU'));
   (s.awake_hours || []).slice(0, 2).forEach(w => sl.push(chip('', IC.sun, hoursText(w))));
   if ((s.awake_hours || []).length > 2) sl.push(chip('off', IC.sun, `+${s.awake_hours.length - 2} more awake hours`));
   if (s.forced === 'hold') sl.push(chip('auto', IC.lock, s.forced_until ? `Kept awake until ${fmtWhen(s.forced_until)}` : 'Kept awake until released'));
   if (s.block_wake) sl.push(chip('bad', IC.off, 'Won\'t wake when opened'));
   const op = openedInfo(s.last_open);
-  const usage = st === 'running' && s.stats ? { cpu: s.stats.cpu, mem: s.stats.mem } : null;
+  const usage = st === 'running' && s.stats ? { cpu: s.stats.cpu, mem: s.stats.mem, gpu: s.stats.gpu } : null;
   let warn = '';
   if (s.companion_error) warn += `<div class="warn">${esc(s.companion_error)}</div>`;
   if (s.update_error) warn += `<div class="warn">${esc(s.update_error)}<button data-act="retryupdate" data-n="${esc(s.name)}">Try again next time</button></div>`;
@@ -1259,7 +1285,9 @@ function svcPanel(s, c) {
     const run = cs === 'running';
     return `<div class="comp-row"><div class="cn"><b>${esc(n)}</b><span class="pill ${run ? 'c-green' : cs === 'missing' ? 'c-red' : 'c-gray'}">${run ? 'Running' : cs === 'missing' ? 'Missing' : 'Stopped'}</span>
       <span class="dstate">${esc((byName[n] || {}).image || '')}</span></div>
-      <span class="use">CPU <b>${u ? u.cpu + '%' : '–'}</b></span><span class="use">Memory <b>${u ? fmtMB(u.mem) : '–'}</b></span></div>`;
+      <span class="use">CPU <b>${u ? u.cpu + '%' : '–'}</b></span><span class="use">Memory <b>${u ? fmtMB(u.mem) : '–'}</b></span>${((byName[n] || {}).gpus || []).map((t, i) => {
+        const g = u && (u.gpu || [])[i];
+        return `<span class="use" title="${esc(g ? gpuTitle(g) : '')}">${gpuName(g || t)} <b>${g && g.pct != null ? g.pct + '%' : '–'}</b></span>`; }).join('')}</div>`;
   }).join('')}</div>` : '';
   return `<div class="app">
     <div class="app-head">
@@ -1271,7 +1299,7 @@ function svcPanel(s, c) {
     <div class="app-cols">
       <div class="app-col"><span class="col-h">Sleep</span>${sl.join('')}</div>
       <div class="app-col"><span class="col-h">Updates</span>${updateChips(s.updates, true)}</div>
-      <div class="app-col"><span class="col-h">Usage</span>${usageHtml(usage, st)}</div>
+      <div class="app-col"><span class="col-h">Usage</span>${usageHtml(usage, st, (c || {}).gpus)}</div>
       <div class="app-col"><span class="col-h">${op.label}</span>${op.who ? `<span class="opened">${op.icon}${esc(op.who)}</span>` : ''}<span class="opened-sub">${esc(op.sub)}</span></div>
     </div>
     ${compHtml}
@@ -1295,7 +1323,7 @@ function ctrPanel(c) {
     <div class="app-cols">
       <div class="app-col"><span class="col-h">Sleep</span>${chip('off', IC.off, run ? 'Not managed, always on' : 'Not managed')}${m && m.next_restart_text ? chip('', IC.auto, `Restarts ${m.next_restart_text}`) : ''}</div>
       <div class="app-col"><span class="col-h">Updates</span>${updateChips(c.updates, false)}</div>
-      <div class="app-col"><span class="col-h">Usage</span>${usageHtml(run ? c.usage : null, run ? 'running' : 'stopped')}</div>
+      <div class="app-col"><span class="col-h">Usage</span>${usageHtml(run ? c.usage : null, run ? 'running' : 'stopped', c.gpus)}</div>
       <div class="app-col"><span class="col-h">Last opened by</span><span class="opened-sub">Not tracked: Stowaway isn't in front of it</span></div>
     </div>
   </div>`;
@@ -1460,6 +1488,9 @@ function openApp(mode, c, svc) {
   f.busy_check.checked = svc ? svc.busy_check !== false : true;
   f.busy_cpu.value = svc && svc.busy_cpu != null ? svc.busy_cpu : '';
   f.busy_net.value = svc && svc.busy_net != null ? svc.busy_net : '';
+  f.gpu_check.checked = svc ? svc.gpu_check !== false : true;
+  f.busy_gpu.value = svc && svc.busy_gpu != null ? svc.busy_gpu : '';
+  renderGpuBox();
   syncBusyRow();
   let bh = 'Checked every few seconds. Leave the numbers empty to use the defaults from System Settings.';
   if (svc && svc.stats) bh = `Right now: CPU <b>${svc.stats.cpu}%</b>${svc.stats.net != null ? ` · network <b>${fmtRate(svc.stats.net)}</b>` : ''}${svc.busy ? ', so it counts as busy' : ''}. ` + bh;
@@ -1505,10 +1536,31 @@ function renderNotes() {
   const da = dashApps || {}, n = svc ? ['homarr', 'heimdall', 'homepage', 'glance'].filter(k => (da[k] || []).includes(svc.name)).length : 0;
   set('nt-dash', n ? String(n) : '');
 }
+/* GPUs of an app and its companions: [{name, type}]. */
+function gpusFor(c, comps) {
+  const out = ((c || {}).gpus || []).map(t => ({ name: c.name, type: t }));
+  (comps || []).forEach(n => ((containers.find(x => x.name === n) || {}).gpus || []).forEach(t => out.push({ name: n, type: t })));
+  return out;
+}
+/* GPU settings only exist for apps that have a GPU, themselves or through a companion. */
+function renderGpuBox() {
+  const f = $('form'), svc = editing, c = adding || dlgCtr;
+  const list = gpusFor(c, svc ? svc.companions : []);
+  $('gpuBox').hidden = !list.length || f.mode.value === 'manual';
+  if ($('gpuBox').hidden) return;
+  $('gpuRow').style.opacity = f.gpu_check.checked ? 1 : .45;
+  const kinds = [...new Set(list.map(g => gpuName(g.type)))].join(' and ');
+  const via = list.every(g => g.name !== (c || {}).name) ? ` through ${[...new Set(list.map(g => `<b>${esc(g.name)}</b>`))].join(' and ')}` : '';
+  const now = ((svc && svc.stats && svc.stats.gpu) || []).filter(g => g.pct != null).map(g => `${gpuName(g)} <b>${g.pct}%</b>${g.part ? ` (${esc(g.part)})` : ''}`).join(' · ');
+  $('gpuHint').innerHTML = `This app has an <b>${esc(kinds)}</b>${via}. Transcoding on a GPU uses little CPU, so without this it could be put to sleep in the middle of a job.${now ? ` Right now: ${now}.` : ''}`
+    .replace('an <b>GPU', 'a <b>GPU');
+}
+$('form').gpu_check.addEventListener('change', renderGpuBox);
 function syncMode() {
   const f = $('form'), manual = f.mode.value === 'manual';
   $('idleWrap').hidden = manual;
   $('busySection').hidden = manual;
+  renderGpuBox();
   $('busyOff').hidden = !manual;
   $('linkOpt').textContent = manual ? 'optional' : '';
   $('modeHint').innerHTML = manual
@@ -1587,6 +1639,7 @@ $('form').addEventListener('submit', async (e) => {
       update_every: Number(f.upd_every.value || 0),
       busy_cpu: f.busy_cpu.value === '' ? null : Number(f.busy_cpu.value),
       busy_net: f.busy_net.value === '' ? null : Number(f.busy_net.value),
+      ...($('gpuBox').hidden ? {} : { gpu_check: f.gpu_check.checked, busy_gpu: f.busy_gpu.value === '' ? null : Number(f.busy_gpu.value) }),
       awake_hours: readHours(),
       companions: [...$('compList').querySelectorAll('input[data-comp]:checked')].map(x => x.dataset.comp),
     };

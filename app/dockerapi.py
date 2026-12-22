@@ -193,6 +193,10 @@ class Docker:
             params["one-shot"] = "1"
         return await self.request("GET", f"/containers/{quote(name, safe='')}/stats", params=params, timeout=30)
 
+    async def top(self, name: str):
+        """The container's processes, with their numbers on the server."""
+        return await self.request("GET", f"/containers/{quote(name, safe='')}/top")
+
     # ---- images ----
     async def image(self, name: str):
         return await self.request("GET", f"/images/{quote(name, safe='')}/json")
@@ -239,10 +243,12 @@ class Docker:
                     return tar.extractfile(m).read(), m
         return None, None
 
-    async def exec_run(self, name: str, cmd: "list[str]", user: str = "", timeout: float = 120):
+    async def exec_run(self, name: str, cmd: "list[str]", user: str = "", timeout: float = 120,
+                       privileged: bool = False):
         """Run a command in a running container. Returns (exit code, output)."""
         ex = await self.request("POST", f"/containers/{quote(name, safe='')}/exec", json_body={
-            "Cmd": cmd, "User": user, "AttachStdout": True, "AttachStderr": True, "Tty": True})
+            "Cmd": cmd, "User": user, "AttachStdout": True, "AttachStderr": True, "Tty": True,
+            **({"Privileged": True} if privileged else {})}, timeout=timeout)
         r = await self.request("POST", f"/exec/{ex['Id']}/start", json_body={"Detach": False, "Tty": True},
                                timeout=timeout, raw=True)
         out = r.content.decode("utf-8", "replace")
