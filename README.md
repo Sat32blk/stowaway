@@ -211,6 +211,15 @@ Choose where the certificate comes from:
 
 Click **Save and get certificate** and watch the status box. Tick **Test certificates** while experimenting; Let's Encrypt limits how many real certificates you can request per week.
 
+### HTTPS for one app, without a domain
+
+Some apps refuse to open over plain `http://`, with a message like *This application requires a secure connection (HTTPS)*. The linuxserver desktop apps (Audacity, Cura, OpenShot and others) are the usual ones. For those, tick **Use HTTPS for this link** in the app's **Settings → Address & opening** and open `https://192.168.1.2:<link port>`. Nothing else needs setting up, and the options above can stay off.
+
+- Stowaway makes the certificate itself, so each browser shows a warning the first time: choose *Advanced*, then *Continue*.
+- The same port keeps answering `http://`. Browsers are sent on to `https://`; TV apps, API clients and dashboard checks carry on as before.
+- **App port** stays the app's plain HTTP port, which is **3000** for linuxserver desktop apps, not 3001.
+- It isn't available with *Go to the app's own address*.
+
 ### DuckDNS step by step
 
 1. Sign in at [duckdns.org](https://www.duckdns.org), add a name such as `myhome`, and make sure it shows your home's public IP.

@@ -27,6 +27,7 @@ log = logging.getLogger("stowaway")
 SOURCES = ("selfsigned", "duckdns", "cloudflare", "http", "custom")
 LE_SOURCES = ("duckdns", "cloudflare", "http")
 RENEW_BEFORE = 30 * 86400
+SELF_SIGNED_DAYS = 825                # the longest that Apple devices accept
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 
 
@@ -145,22 +146,39 @@ class CertManager:
             "custom_dir": str(self.dir / "certs" / "custom"),
         }
 
+    # ---- link ports set to HTTPS ----
+    def link_cert(self):
+        """(cert, key) for link ports that use HTTPS. People open those by the server's IP
+        address, which no certificate authority vouches for, so it's always one made here,
+        separate from the HTTPS settings. It's kept for as long as possible, because browsers
+        ask again whenever it changes."""
+        cert, key = self.dir / "certs" / "links.crt", self.dir / "certs" / "links.key"
+        if not (cert.exists() and key.exists()) or \
+                time.time() - cert.stat().st_mtime > SELF_SIGNED_DAYS * 86400 - RENEW_BEFORE:
+            host = re.sub(r"[^a-z0-9.-]", "", socket.gethostname().lower()).strip(".-")
+            names = ["localhost"] + ([host, f"{host}.local"] if host and "." not in host else [host] if host else [])
+            self._write_selfsigned(cert, key, "Stowaway links", names, local_ips())
+        return cert, key
+
     # ---- self-signed ----
     def make_selfsigned(self):
-        from cryptography import x509
-        from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import ec
-        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
         s = self.settings()
         domain = s.get("https_domain", "").strip().lower()
         dns = ["localhost"]
         if domain:
             dns += [domain, f"*.{domain}"]
         dns += [n for n in self.wanted_names() if not covers(dns, n)]
-        ips = local_ips()
+        self._write_selfsigned(*self.paths("selfsigned"), domain or "Stowaway", dns, local_ips())
+
+    @staticmethod
+    def _write_selfsigned(cert_path: Path, key_path: Path, common_name: str, dns: list, ips: list):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
         key = ec.generate_private_key(ec.SECP256R1())
         name = x509.Name([
-            x509.NameAttribute(NameOID.COMMON_NAME, domain or "Stowaway"),
+            x509.NameAttribute(NameOID.COMMON_NAME, common_name),
             x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Stowaway self-signed"),
         ])
         now = dt.datetime.now(dt.timezone.utc)
@@ -171,12 +189,11 @@ class CertManager:
                 .public_key(key.public_key())
                 .serial_number(x509.random_serial_number())
                 .not_valid_before(now - dt.timedelta(minutes=5))
-                .not_valid_after(now + dt.timedelta(days=825))
+                .not_valid_after(now + dt.timedelta(days=SELF_SIGNED_DAYS))
                 .add_extension(x509.SubjectAlternativeName(san), critical=False)
                 .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
                 .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
                 .sign(key, hashes.SHA256()))
-        cert_path, key_path = self.paths("selfsigned")
         cert_path.parent.mkdir(parents=True, exist_ok=True)
         key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
                                                serialization.PrivateFormat.PKCS8,

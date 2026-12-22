@@ -707,6 +707,7 @@ class Service:
         ka = cfg.get("keep_awake")
         self.keep_awake = "forever" if ka == "forever" else (float(ka) if ka else None)
         self.open_mode = cfg.get("open_mode") if cfg.get("open_mode") in ("proxy", "direct") else "proxy"
+        self.link_https = bool(cfg.get("link_https", False))
         self.update_on_wake = bool(cfg.get("update_on_wake", False))
         self.update_every = float(cfg.get("update_every", 24))       # hours; 0 = every wake
         self.update_checked = float(cfg.get("update_checked") or 0)
@@ -714,6 +715,12 @@ class Service:
         self.block_wake = bool(cfg.get("block_wake", False))         # "don't wake": visitors can't start it
         # Companion containers start and sleep together with this app (e.g. tdarr's nodes).
         self.companions = [c for c in dict.fromkeys(cfg.get("companions") or []) if c and c != self.container]
+
+    @property
+    def https_link(self) -> bool:
+        """The link port answers over HTTPS. Not when browsers are sent to the app's own
+        address: that one is out of Stowaway's hands."""
+        return bool(self.link_https and self.link_port and self.open_mode == "proxy")
 
     @property
     def upstream(self):
@@ -745,6 +752,8 @@ class Service:
             cfg["keep_awake"] = self.keep_awake
         if self.open_mode != "proxy":
             cfg["open_mode"] = self.open_mode
+        if self.link_https:
+            cfg["link_https"] = True
         if self.update_on_wake:
             cfg["update_on_wake"] = True
             cfg["update_every"] = self.update_every
@@ -775,6 +784,7 @@ class Service:
             "via_macvlan": self.via_macvlan,
             **activity_api(self),
             "https_url": https_url(self),
+            "https_link": self.https_link,
             "update": self.update_progress,
             "direct": self.direct,
             "update_info": self.update_info,
@@ -962,6 +972,71 @@ class QuietServer(uvicorn.Server):
         await self.stop.wait()
 
 
+class LinkServer(QuietServer):
+    """For a link port set to HTTPS. The port answers both ways: a TLS connection (its first
+    byte is 0x16) gets HTTPS, anything else plain HTTP, so TV apps, API clients and old
+    bookmarks that use http:// keep working. proxy() sends browsers on to https://."""
+
+    async def startup(self, sockets=None):
+        await super().startup(sockets=[])          # sets things up without listening
+        self.accepting = [asyncio.create_task(self._accept(s)) for s in sockets or []]
+
+    async def shutdown(self, sockets=None):
+        for t in self.accepting:
+            t.cancel()
+        await asyncio.gather(*self.accepting, return_exceptions=True)
+        await super().shutdown(sockets=sockets)
+
+    async def _accept(self, sock):
+        loop = asyncio.get_running_loop()
+        sock.setblocking(False)
+        greeting = set()
+        try:
+            while True:
+                try:
+                    conn, _ = await loop.sock_accept(sock)
+                except OSError as e:               # e.g. out of file handles: ease off, keep listening
+                    log.warning("couldn't accept a connection: %s", e)
+                    await asyncio.sleep(1)
+                    continue
+                t = asyncio.create_task(self._greet(loop, conn))
+                greeting.add(t)
+                t.add_done_callback(greeting.discard)
+        finally:
+            for t in greeting:
+                t.cancel()
+
+    async def _greet(self, loop, conn):
+        def make():
+            return self.config.http_protocol_class(config=self.config, server_state=self.server_state,
+                                                   app_state=self.lifespan.state)
+        try:
+            conn.setblocking(False)
+            first = await asyncio.wait_for(self._peek(loop, conn), 60)
+            if not first:
+                conn.close()
+                return
+            tls = self.config.ssl if first == b"\x16" else None
+            await loop.connect_accepted_socket(make, conn, ssl=tls)
+        except asyncio.CancelledError:
+            conn.close()
+            raise
+        except Exception as e:                     # hung up, or refused our certificate (browsers do, once)
+            log.debug("connection dropped before a request: %s", e or type(e).__name__)
+            conn.close()
+
+    @staticmethod
+    async def _peek(loop, conn) -> bytes:
+        """The first byte, left in place for whoever reads the connection next."""
+        ready = loop.create_future()
+        loop.add_reader(conn, lambda: ready.done() or ready.set_result(None))
+        try:
+            await ready
+        finally:
+            loop.remove_reader(conn)
+        return conn.recv(1, socket.MSG_PEEK)
+
+
 def bind_socket(port: int) -> socket.socket:
     # IPPROTO_TCP is named so the event loop recognises the connections as TCP and sends
     # replies immediately (TCP_NODELAY). Without it every request after the first on a
@@ -990,7 +1065,8 @@ def port_is_free(port: int) -> bool:
 
 class Listeners:
     def __init__(self):
-        # port -> (server, task, tls) where tls is the certificate fingerprint or None
+        # port -> (server, task, tls) where tls is None, a certificate fingerprint, or
+        # ("link", fingerprint) for a link port set to HTTPS
         self.servers: dict[int, tuple] = {}
         self.enabled = False     # off under the test client
         self.https_error = None
@@ -1000,14 +1076,14 @@ class Listeners:
         sock = bind_socket(port)   # raises OSError if something else holds the port
         kw = {}
         if tls:
-            cert, key = certmgr.current()
+            cert, key = certmgr.link_cert() if tls[0] == "link" else certmgr.current()
             kw = {"ssl_certfile": str(cert), "ssl_keyfile": str(key)}
         cfg = uvicorn.Config(app, lifespan="off", log_level="warning", access_log=False,
                              proxy_headers=False, timeout_keep_alive=30,
                              server_header=False, date_header=False, timeout_graceful_shutdown=5,
                              ws="websockets", ws_max_size=64 * 1024 * 1024, **kw)
         logging.getLogger("uvicorn.error").addFilter(_no_reply_cut_dumps)    # (adding it twice does nothing)
-        server = QuietServer(cfg)
+        server = (LinkServer if tls and tls[0] == "link" else QuietServer)(cfg)
         task = asyncio.create_task(server.serve(sockets=[sock]))
         self.servers[port] = (server, task, tls)
         log.info("listening on port %d%s", port, " (HTTPS)" if tls else "")
@@ -1032,6 +1108,15 @@ class Listeners:
     async def _sync(self):
         wanted = {DASHBOARD_PORT: None}
         wanted.update({s.link_port: None for s in reg.services.values() if s.link_port})
+        secure = [s for s in reg.services.values() if s.https_link]
+        if secure:
+            try:
+                fp = ("link", await asyncio.to_thread(lambda: certmgr.link_cert()[0].stat().st_mtime))
+                wanted.update({s.link_port: fp for s in secure})
+            except Exception as e:
+                log.exception("couldn't make a certificate for HTTPS links")
+                for s in secure:
+                    s.error = f"HTTPS for this link isn't on: couldn't make a certificate ({e})."
         self.https_error = None
         if https_on():
             fp = certmgr.fingerprint()
@@ -2705,6 +2790,7 @@ class ServiceIn(BaseModel):
     update_on_wake: bool | None = None
     update_every: float | None = None
     open_mode: str | None = None
+    link_https: bool | None = None
     busy_check: bool | None = None
     busy_cpu: float | None = None
     busy_net: float | None = None
@@ -4147,7 +4233,8 @@ class KeepAwakeIn(BaseModel):
 def _with_link(item: dict, request: Request) -> dict:
     host = split_host(request)[0] or "localhost"
     if item.get("link_port"):
-        item["link"] = f"http://{host}:{item['link_port']}"
+        svc = reg.services.get(item.get("name"))
+        item["link"] = f"http{'s' if svc and svc.https_link else ''}://{host}:{item['link_port']}"
     return item
 
 
@@ -4340,7 +4427,7 @@ async def build_report(private: bool = True) -> str:
         reason, until = forced(svc, now)
         w(f"[{svc.name}] container={svc.container} status={svc.status} transition={svc.transition}")
         w(f"  link port {svc.link_port} -> app port {svc.port} via {svc.upstream} "
-          f"{'(macvlan)' if svc.via_macvlan else ''} open_mode={svc.open_mode} hosts={svc.hosts}")
+          f"{'(macvlan)' if svc.via_macvlan else ''} open_mode={svc.open_mode} https link={svc.https_link} hosts={svc.hosts}")
         w(f"  idle timeout {svc.idle_timeout}s, last used {fmt_secs(now - svc.last_activity)} ago, "
           f"in use {svc.active}, busy={svc.busy_now} stats={svc.stats}")
         w(f"  busy check={svc.busy_check} thresholds={thresholds(svc)} keep awake={svc.keep_awake} "
@@ -4721,7 +4808,7 @@ def start_page(request: Request, svc: Service, preview: str | None = None,
         "status_url": f"{ADMIN}/status/{svc.name}",
         "wake_url": f"{ADMIN}/wake/{svc.name}",
         "dashboard_url": (f"https://stowaway.{https_domain()}{https_suffix()}{ADMIN}"
-                          if request.url.scheme == "https" and https_domain()
+                          if request.url.scheme == "https" and https_domain() and host.endswith(https_domain())
                           else f"http://{host}:{DASHBOARD_PORT}{ADMIN}"),
         "eta": eta if eta is not None else (None if not preview else 5),
         "eta_total": total,
@@ -5081,6 +5168,13 @@ async def proxy(request: Request, path: str):
         return await forward(request, svc, passive=True)
 
     wants_page = request.method == "GET" and "text/html" in request.headers.get("accept", "")
+    if (wants_page and svc.https_link and server_port == svc.link_port and request.url.scheme == "http"
+            and request.headers.get("x-forwarded-proto") != "https"):     # (a proxy in front already does HTTPS)
+        # Temporary and never stored, so turning HTTPS off again just works.
+        raw = (request.scope.get("raw_path") or b"/").decode("latin-1")
+        query = request.scope.get("query_string", b"").decode("latin-1")
+        return RedirectResponse(f"https://{request.headers.get('host', host)}{raw}{'?' + query if query else ''}",
+                                status_code=307, headers={"Cache-Control": "no-store"})
     if svc.block_wake and (svc.status != "running" or svc.transition == "stopping"):
         log.debug("%s %s for %s from %s: switched off (don't wake)", request.method, request.url.path, svc.name, who)
         if wants_page:
@@ -5136,6 +5230,7 @@ async def main():
         while True:
             try:
                 await apply_https()
+                await listeners.sync()       # also renews the certificate for HTTPS links in time
             except Exception:
                 log.exception("certificate check failed")
             await asyncio.sleep(12 * 3600)

@@ -658,6 +658,10 @@ label.short { max-width: 300px; }
           </div>
           <datalist id="portList"></datalist>
           <p class="hint" id="portHint" style="margin:0"></p>
+          <div class="box">
+            <label class="checkline"><input type="checkbox" name="link_https"> Use HTTPS for this link</label>
+            <p class="hint" id="secHint" style="margin:0"></p>
+          </div>
           <label>When opened
             <select name="open_mode">
               <option value="proxy">Stay on Stowaway's address (recommended)</option>
@@ -1044,7 +1048,7 @@ let httpsTrusted = false, lastUsername = null;
 function linksFor(s) {
   const out = [];
   if (s.https_url && httpsTrusted) out.push(s.https_url);
-  if (s.link_port) out.push(`http://${host}:${s.link_port}`);
+  if (s.link_port) out.push(`http${s.https_link ? 's' : ''}://${host}:${s.link_port}`);
   s.hosts.forEach(h => out.push(`http://${h}`));
   if (s.https_url && !httpsTrusted) out.push(s.https_url);
   return out;
@@ -1384,7 +1388,8 @@ function httpsFor(name) {
 function linkHint(c, linkPort) {
   if (!linkPort && $('form').mode.value === 'manual')
     return 'No link port: it can only be woken from Home Assistant, the API or this dashboard, not by opening a link.';
-  const url = `http://${host}:${linkPort || '…'}`;
+  const f0 = $('form'), sec = f0.link_https.checked && f0.open_mode.value === 'proxy';
+  const url = `http${sec ? 's' : ''}://${host}:${linkPort || '…'}`;
   let t = `You'll open it at <b>${esc(url)}</b>. Use that link in bookmarks and dashboards.`;
   const hs = c && httpsFor(c.name);
   if (hs) t += ` Over HTTPS: <b>${esc(hs)}</b>.`;
@@ -1466,6 +1471,8 @@ function openApp(mode, c, svc) {
     `Times are in <b>${esc(settingsCache.timezone_effective || 'UTC')}</b> (System Settings → General).`;
   // address
   f.open_mode.value = (svc && svc.open_mode) || 'proxy';
+  f.link_https.checked = !!(svc && svc.link_https);
+  renderSecHint();
   renderOpenHint();
   $('linkHint').innerHTML = linkHint(c, f.link_port.value);
   f.link_port.oninput = () => { $('linkHint').innerHTML = linkHint(c, f.link_port.value); renderNotes(); };
@@ -1576,6 +1583,7 @@ $('form').addEventListener('submit', async (e) => {
       busy_check: f.busy_check.checked,
       update_on_wake: f.upd_on.checked,
       open_mode: f.open_mode.value,
+      link_https: f.link_https.checked,
       update_every: Number(f.upd_every.value || 0),
       busy_cpu: f.busy_cpu.value === '' ? null : Number(f.busy_cpu.value),
       busy_net: f.busy_net.value === '' ? null : Number(f.busy_net.value),
@@ -1936,6 +1944,15 @@ function renderOpenHint() {
   }
   $('openHint').innerHTML = h;
 }
+function renderSecHint() {
+  const f = $('form'), off = f.open_mode.value !== 'proxy';
+  f.link_https.disabled = off;
+  $('secHint').innerHTML = off ? "Only works with <i>Stay on Stowaway's address</i> below."
+    : 'For apps that refuse to open without HTTPS, such as linuxserver desktop apps (Audacity, Cura…). Stowaway makes the certificate itself, so each browser shows a warning the first time: choose <i>Advanced</i>, then <i>Continue</i>. Old <code>http://</code> links still work: browsers are sent to <code>https://</code>, and TV apps and API clients carry on as before.';
+}
+function secChanged() { renderSecHint(); $('linkHint').innerHTML = linkHint(adding || dlgCtr, $('form').link_port.value); }
+$('form').open_mode.addEventListener('change', secChanged);
+$('form').link_https.addEventListener('change', secChanged);
 $('form').open_mode.addEventListener('change', renderOpenHint);
 $('form').port.addEventListener('input', renderOpenHint);
 
