@@ -166,8 +166,8 @@ Turn it on per app under **Settings → Updates & restarts → Auto-update when 
 
 If the new version won't start, Stowaway puts the previous container back, points the image name back at the working version (so a `docker compose up` doesn't pick up the broken one), shows a note on the app's panel, and won't try that version again. **Try again next time** on the panel clears that.
 
-- **At most every** (default 24 hours) limits how often the registry is asked when it wakes; 0 checks on every wake.
-- If the registry can't be reached, the app just starts on its current version.
+- An update that the regular update checks have already found is installed the next time the app wakes. **At most every** (default 24 hours) only limits how often a wake asks the registry when nothing is known to be waiting; 0 asks on every wake.
+- If the registry can't be reached or the download fails, the app just starts on its current version, and a later wake tries again (at least an hour after a failed download).
 - Updates on wake only happen while an app is asleep, never while it's running. (Scheduled restarts and **Update now** can also update apps that are running.)
 - Pinned images (`image@sha256:…`) and images built on the server are never updated.
 - **Private registries:** uncomment the `config.json` line in `docker-compose.yml` so Stowaway can use the server's `docker login`.

@@ -681,6 +681,7 @@ class Service:
         self.acct_at = None          # last time sleep was credited
         self.own_addrs = set()       # host:port forms of the app's own address, for fixing redirects
         self.update_info = None      # result of the last update check
+        self.update_retry_at = 0.0   # after a failed download: don't try again on a wake before this
         self.update_error = None
         self.companion_error = None
         self.lock = asyncio.Lock()
@@ -1128,30 +1129,30 @@ def ready_delay(svc: Service) -> float:
     return max(0.0, float(d or 0))
 
 
-async def check_for_update(svc: Service, force=False):
-    """Ask the registry about a newer version; records and returns the result."""
-    now = time.time()
-    svc.update_checked = now
-    reg.save()
-    try:
-        info = await asyncio.wait_for(driver.check_update(svc.container), 20)
-        log.debug("update check for %s: %s", svc.name, info)
-    except Exception as e:
-        info = {"status": "error", "detail": str(e) or "no answer from the image registry"}
-        log.warning("update check for %s failed: %s", svc.name, info["detail"])
-    svc.update_info = {**info, "at": now}
-    return svc.update_info
+UPDATE_RETRY = 3600      # after a failed download, wakes leave the update alone for this long
+
+
+def update_due(svc: Service, now: float) -> bool:
+    """Should this wake look for a new version? Yes when one is already known to be waiting
+    (the regular update checks find most of them), otherwise when the last check is long
+    enough ago. The regular checks count as checks here, so a recent "nothing new" is
+    believed, but they must never put off an update they found."""
+    if now < svc.update_retry_at:
+        return False
+    if update_state(svc.container)["available"]:
+        return True
+    return not svc.update_every or now - svc.update_checked >= svc.update_every * 3600
 
 
 async def install_update(svc: Service):
     """If a newer version is due, download it and swap the container.
     Returns (new_id, old_id, info) when swapped, else None. Never raises."""
-    if not svc.update_on_wake:
+    if not svc.update_on_wake or not update_due(svc, time.time()):
         return None
-    if svc.update_every and time.time() - svc.update_checked < svc.update_every * 3600:
-        return None
-    info = await check_for_update(svc)
-    if info["status"] != "update" or info.get("remote") == svc.update_skip:
+    info = await check_container_update(svc.container, timeout=20)
+    if info["status"] == "error":
+        log.warning("update check for %s failed: %s", svc.name, info["detail"])
+    if info["status"] != "update" or info.get("remote") in bad_versions(svc.container):
         return None
     log.info("updating %s to the newest %s", svc.name, info["ref"])
     svc.transition = "updating"
@@ -1168,8 +1169,14 @@ async def install_update(svc: Service):
                 await driver.restore_tag(info["ref"], old_image, new_image)
             except Exception as e2:
                 log.error("couldn't restore the image name for %s: %s", svc.name, e2)
-        svc.update_error = f"Couldn't update to the new version ({e}). Still using the current one."
-        svc.update_skip = info.get("remote")
+        if new_image:
+            svc.update_error = f"Couldn't update to the new version ({e}). Still using the current one."
+            svc.update_skip = info.get("remote")
+        else:
+            # Only the download failed (connection, registry, disk space): nothing wrong with
+            # the version itself, so it stays waiting and a later wake tries again.
+            svc.update_error = f"Couldn't download the new version ({e}). Still using the current one; will try again later."
+            svc.update_retry_at = time.time() + UPDATE_RETRY
         reg.save()
         log.error("update of %s failed: %s", svc.name, e)
         return None
@@ -1656,11 +1663,17 @@ def mark_current(name: str):
         svc.update_info = {**(svc.update_info or {}), "status": "current", "at": now, "updated_at": now}
 
 
+def bad_versions(name: str) -> set:
+    """Versions of this container's image that didn't work and aren't tried again."""
+    svc = reg.by_container(name)
+    return {(reg.maintenance.get(name) or {}).get("update_skip"), svc.update_skip if svc else None} - {None}
+
+
 def update_state(name: str) -> dict:
     e = reg.maintenance.get(name) or {}
     svc = reg.by_container(name)
     info = latest_update_info(name) or {}
-    skip = {e.get("update_skip"), svc.update_skip if svc else None} - {None}
+    skip = bad_versions(name)
     sched = e.get("schedule") or None
     auto, nxt = None, None
     if sched and sched.get("update"):
@@ -1683,18 +1696,22 @@ def update_state(name: str) -> dict:
     }
 
 
-async def check_container_update(name: str, save: bool = True) -> dict:
+async def check_container_update(name: str, save: bool = True, timeout: float = 30) -> dict:
+    """Ask the registry about a newer version; records and returns the result."""
     now = time.time()
     try:
-        info = await asyncio.wait_for(driver.check_update(name), 30)
+        info = await asyncio.wait_for(driver.check_update(name), timeout)
     except Exception as e:
         info = {"status": "error", "detail": str(e) or "no answer from the image registry"}
     log.debug("update check for %s: %s", name, info)
     info = {**info, "at": now}
-    maint_entry(name)["update_info"] = info
+    known = latest_update_info(name)
+    # A failed check doesn't make an update that was already found go away.
+    record = {**known, "at": now} if info["status"] == "error" and known and known.get("status") == "update" else info
+    maint_entry(name)["update_info"] = record
     svc = reg.by_container(name)
     if svc:
-        svc.update_info = info
+        svc.update_info = record
         svc.update_checked = now
     if save:
         reg.save()
@@ -2280,8 +2297,7 @@ async def maintain(name: str, sched: dict, st: dict):
         except Exception as e:
             info = {"status": "error", "detail": str(e) or "no answer from the image registry"}
         if info["status"] == "update":
-            bad = {maint_entry(name).get("update_skip"), svc.update_skip if svc else None} - {None}
-            if info.get("remote") in bad:
+            if info.get("remote") in bad_versions(name):
                 note = "A newer version exists, but it failed last time, so it was skipped."
             else:
                 upd = info
@@ -3213,14 +3229,15 @@ async def start(name: str):
 @admin.post("/api/services/{name}/check-update")
 async def check_update_now(name: str):
     svc = get_svc(name)
-    await check_for_update(svc)
+    await check_container_update(svc.container)
     return svc.to_api()
 
 
 @admin.post("/api/services/{name}/retry-update")
 async def retry_update(name: str):
     svc = get_svc(name)
-    svc.update_skip, svc.update_error, svc.update_checked = None, None, 0.0
+    svc.update_skip, svc.update_error, svc.update_checked, svc.update_retry_at = None, None, 0.0, 0.0
+    maint_entry(svc.container).pop("update_skip", None)
     reg.save()
     return svc.to_api()
 
