@@ -118,7 +118,8 @@ async def _is_podman(dk) -> bool:
 
 
 async def check(dk, name: str):
-    """{'status': 'update'|'current'|'unsupported', 'ref', 'remote', 'detail'}"""
+    """{'status': 'update'|'current'|'unsupported', 'ref', 'remote', 'detail'}, plus 'local' (the
+    installed digest, when it's another one) and 'label' (the version the installed image says it is)"""
     a = await dk.inspect(name)
     ref = (a.get("Config") or {}).get("Image", "")
     why = managed_elsewhere(a) or is_updatable_ref(ref)
@@ -136,9 +137,11 @@ async def check(dk, name: str):
             return {"status": "unsupported", "ref": ref,
                     "detail": "this container engine can't check registries for new versions"}
         raise UpdateError(f"couldn't reach the image registry: {friendly(e)}")
+    label = ((img.get("Config") or {}).get("Labels") or {}).get("org.opencontainers.image.version")
+    known = {"ref": ref, "remote": remote, "label": str(label)[:60] if label else None}
     if remote in local:
-        return {"status": "current", "ref": ref, "remote": remote}
-    return {"status": "update", "ref": ref, "remote": remote}
+        return {"status": "current", **known}
+    return {"status": "update", "local": local[0], **known}
 
 
 async def pull(dk, ref: str, on_progress):

@@ -11,6 +11,7 @@ ports or container IPs without changing them.
 import asyncio
 import base64
 import html
+import hashlib
 import io
 import json
 import contextlib
@@ -450,8 +451,9 @@ class DemoDriver:
         await asyncio.sleep(0.3)
         ref = self.state[name]["image"] + ":latest"
         if name in self.updatable:
-            return {"status": "update", "ref": ref, "remote": "sha256:demo-new-" + name}
-        return {"status": "current", "ref": ref, "remote": "sha256:demo"}
+            return {"status": "update", "ref": ref, "remote": "sha256:" + hashlib.sha256(name.encode()).hexdigest(),
+                    "local": "sha256:" + hashlib.sha256(ref.encode()).hexdigest(), "label": "1.4.2"}
+        return {"status": "current", "ref": ref, "remote": "sha256:" + hashlib.sha256(name.encode()).hexdigest()}
 
     async def pull(self, ref, on_progress):
         total = 180 * 1024 * 1024
@@ -1803,10 +1805,10 @@ def mark_current(name: str):
     """After installing a new version: nothing is waiting any more."""
     now = time.time()
     e = maint_entry(name)
-    e["update_info"] = {**(e.get("update_info") or {}), "status": "current", "at": now}
+    e["update_info"] = {**(e.get("update_info") or {}), "status": "current", "at": now, "label": None}
     svc = reg.by_container(name)
     if svc:
-        svc.update_info = {**(svc.update_info or {}), "status": "current", "at": now, "updated_at": now}
+        svc.update_info = {**(svc.update_info or {}), "status": "current", "at": now, "updated_at": now, "label": None}
 
 
 def bad_versions(name: str) -> set:
@@ -2247,7 +2249,7 @@ async def container_status(name: str):
     seen("api")
     cached = driver.cached_status(name)
     st = cached if cached is not None else await driver.status(name)
-    if st == "missing":
+    if st == "missing" and not m["running"]:      # (it's briefly gone while an update swaps it)
         return None
     running = st == "running"
     summary = ("Running" if running else "Stopped")
@@ -2256,7 +2258,8 @@ async def container_status(name: str):
     elif m["next_restart_text"]:
         summary += f" · restart {m['next_restart_text']}"
     use = (usage_of(name) or {}) if running else {}
-    return {"name": name, "container": name, "controlled": False, "state": "running" if running else "stopped",
+    return {"name": name, "container": name, "controlled": False,
+            "state": "running" if running else "maintenance" if m["running"] else "stopped",
             "running": running, "summary": summary, "wake_blocked": False, "maintenance": m,
             "cpu": use.get("cpu"), "memory_mb": use.get("mem"), "gpu": gpu_brief(use.get("gpu")), "mode": "schedule",
             "mode_text": ("Not managed · restarts " + re.sub(r"^(Daily|Monthly)", lambda x: x.group(1).lower(), m["schedule"]))
@@ -2274,6 +2277,7 @@ maint_state: dict[str, dict] = {}      # container -> live progress of a running
 maint_queue: list[str] = []            # "Run now" requests, in order
 maint_force_update: set[str] = set()   # queued with "Update now": install a newer version even without a schedule
 maint_open: set[str] = set()              # ... of apps someone is waiting to open
+maint_update_only: set[str] = set()    # ... from the API: don't restart if there's nothing to install
 maint_wake = asyncio.Event()
 
 
@@ -2368,7 +2372,7 @@ async def maintain_update(name: str, svc: Service | None, info: dict, running: b
         new_image = await driver.pull(ref, lambda p: st.update(p))
     except Exception as e:
         msg = f"Couldn't download the new version ({e})."
-        if running and not st.get("open"):
+        if running and not st.get("update_only"):
             problem = await restart_now(name, st)
             return "failed", msg + (f" Restarted the current version, but {problem}." if problem
                                     else " Restarted the current version instead.")
@@ -2451,10 +2455,7 @@ async def maintain(name: str, sched: dict, st: dict):
     note, upd = "", None
     if sched.get("update"):
         st.update(phase="checking for updates")
-        try:
-            info = await asyncio.wait_for(driver.check_update(name), 30)
-        except Exception as e:
-            info = {"status": "error", "detail": str(e) or "no answer from the image registry"}
+        info = await check_container_update(name, save=False)      # (saved with the job's result)
         if info["status"] == "update":
             if info.get("remote") in bad_versions(name):
                 note = "A newer version exists, but it failed last time, so it was skipped."
@@ -2473,8 +2474,8 @@ async def maintain(name: str, sched: dict, st: dict):
     if upd:
         log.info("maintenance: updating %s to the newest %s", name, upd["ref"])
         return await maintain_update(name, svc, upd, running, st)
-    if st.get("open"):
-        # The button is only about updating: without a new version there's no reason to restart.
+    if st.get("update_only"):
+        # Only an update was asked for: without a new version there's no reason to restart.
         if note.startswith("Already"):
             return "ok", note
         return "failed", note
@@ -2497,14 +2498,16 @@ async def ready_to_open(svc: Service):
         svc.start_duration = usual             # this wasn't a real start: keep the estimate
 
 
-async def run_maintenance(name: str, manual: bool = False, force_update: bool = False, opening: bool = False):
+async def run_maintenance(name: str, manual: bool = False, force_update: bool = False, opening: bool = False,
+                          update_only: bool = False):
     entry = maint_entry(name)
     sched = dict(entry.get("schedule") or {"update": False})
     if force_update:
         sched["update"] = True
     svc = reg.by_container(name)
     began = time.time()
-    st = maint_state[name] = {"phase": "starting", "pct": None, "since": began, "manual": manual, "open": opening}
+    st = maint_state[name] = {"phase": "starting", "pct": None, "since": began, "manual": manual, "open": opening,
+                              "update_only": opening or update_only}
     try:
         async with (svc.lock if svc else contextlib.nullcontext()):
             if svc:
@@ -2544,8 +2547,10 @@ def record(name: str, result: str, msg: str):
 async def maintenance_tick():
     while maint_queue:
         first = maint_queue[0]
-        await run_maintenance(first, manual=True, force_update=first in maint_force_update, opening=first in maint_open)
+        await run_maintenance(first, manual=True, force_update=first in maint_force_update, opening=first in maint_open,
+                              update_only=first in maint_update_only)
         maint_force_update.discard(first)
+        maint_update_only.discard(first)
         maint_open.discard(first)
         maint_queue.pop(0)
     now, tz = time.time(), local_tz()
@@ -4389,14 +4394,68 @@ def _with_link(item: dict, request: Request) -> dict:
     return item
 
 
+def version_brief(container: str) -> dict:
+    """The app's version for the API: what's installed, what's waiting, and how an install is going.
+    Images have no version numbers to compare, so versions are the start of the image's digest."""
+    u = update_state(container)
+    info = latest_update_info(container) or {}
+    svc = reg.by_container(container)
+    job = maint_state.get(container) or (svc.update_progress if svc else None) or {}
+    queued = container in maint_queue and container not in maint_state
+    last = (reg.maintenance.get(container) or {}).get("last") or {}
+
+    def short(digest):
+        return digest.split(":", 1)[-1][:12] if digest else None
+    installed = info.get("remote") if info.get("status") == "current" else info.get("local")
+    return {
+        "image": info.get("ref"),
+        "supported": u["status"] != "unsupported",
+        "available": u["available"],
+        "installed": short(installed),
+        "installed_label": info.get("label"),       # the version the image says it is, if it does
+        "latest": short(info.get("remote")) if u["available"] else short(installed),
+        "failed_before": u["failed_before"],
+        "checked_at": u["checked_at"],
+        "auto": u["auto"],
+        "installing": u["installing"] or queued,
+        "phase": "waiting" if queued else job.get("phase"),
+        "percent": None if queued else job.get("pct"),
+        "last_result": last.get("result"),
+        "last_message": last.get("message"),
+        "last_at": last.get("at"),
+    }
+
+
+async def _v1_details(item: dict) -> dict:
+    """What only the v1 API adds to an app's status: GPUs, limits, companions and version."""
+    container = item["container"]
+    infos = {d["name"]: d for d in await driver.list()}
+
+    def gpus(name):
+        return list((infos.get(name) or {}).get("gpus") or [])
+    item["gpu_types"] = gpus(container)
+    item["version"] = version_brief(container)
+    svc = reg.by_container(container)
+    if svc:
+        cpu_t, net_t = thresholds(svc)
+        item["limits"] = {"cpu": cpu_t if svc.busy_check else None, "network_kbs": net_t if svc.busy_check else None,
+                          "gpu": gpu_limit(svc) if svc.gpu_check else None}
+        item["busy_by"] = (svc.stats or {}).get("busy_by")
+        item["companions"] = [
+            {"name": c, "running": (infos.get(c) or {}).get("status") == "running", "gpu_types": gpus(c),
+             "cpu": use.get("cpu"), "memory_mb": use.get("mem"), "gpu": gpu_brief(use.get("gpu"))}
+            for c in svc.companions for use in [svc.comp_stats.get(c) or {}]]
+    return item
+
+
 async def _v1_item(name: str, request: Request):
     svc = reg.services.get(name) or reg.by_container(name)
     if svc:
         fresh(svc)
-        return svc, _with_link(app_status(svc), request)
+        return svc, await _v1_details(_with_link(app_status(svc), request))
     item = await container_status(name)
     if item:
-        return None, item
+        return None, await _v1_details(item)
     raise HTTPException(404, f"no app or scheduled container named '{name}'")
 
 
@@ -4420,12 +4479,12 @@ async def v1_apps(request: Request):
     items = []
     for svc in reg.services.values():
         fresh(svc)
-        items.append(_with_link(app_status(svc), request))
-    for name in reg.maintenance:
+        items.append(await _v1_details(_with_link(app_status(svc), request)))
+    for name in list(reg.maintenance):
         if not reg.by_container(name):
             c = await container_status(name)
             if c:
-                items.append(c)
+                items.append(await _v1_details(c))
     return {"apps": items}
 
 
@@ -4448,14 +4507,14 @@ async def v1_wake(request: Request, name: str):
     if svc.status != "running" or svc.transition:
         note_open(svc, api_kind(request), request, getattr(request.state, "token", None))
         kick(svc)
-    return _with_link(app_status(svc), request)
+    return await _v1_details(_with_link(app_status(svc), request))
 
 
 @admin.post("/api/v1/apps/{name}/sleep")
 async def v1_sleep(request: Request, name: str, body: SleepIn):
     svc = _need_svc((await _v1_item(name, request))[0], name)
     sleep_app(svc, body.block)
-    return _with_link(app_status(svc), request)
+    return await _v1_details(_with_link(app_status(svc), request))
 
 
 class PowerIn(BaseModel):
@@ -4475,7 +4534,7 @@ async def v1_power(request: Request, name: str, body: PowerIn):
 async def v1_block(request: Request, name: str, body: BlockIn):
     svc = _need_svc((await _v1_item(name, request))[0], name)
     set_block(svc, body.on)
-    return _with_link(app_status(svc), request)
+    return await _v1_details(_with_link(app_status(svc), request))
 
 
 @admin.post("/api/v1/apps/{name}/keep-awake")
@@ -4485,7 +4544,7 @@ async def v1_keep_awake(request: Request, name: str, body: KeepAwakeIn):
     await hold(svc.name, HoldIn({"minutes": body.minutes, "forever": body.forever}))
     if asleep:
         note_open(svc, api_kind(request), request, getattr(request.state, "token", None))
-    return _with_link(app_status(svc), request)
+    return await _v1_details(_with_link(app_status(svc), request))
 
 
 @admin.post("/api/v1/apps/{name}/restart", status_code=202)
@@ -4494,6 +4553,25 @@ async def v1_restart(request: Request, name: str):
     container = svc.container if svc else name
     await run_maintenance_now(container)
     return {"queued": True, "container": container}
+
+
+@admin.post("/api/v1/apps/{name}/update", status_code=202)
+async def v1_update(request: Request, name: str):
+    """Install a newer version now. Nothing is restarted if there isn't one, and an app that was
+    asleep goes back to sleep afterwards. Follow it in the app's "version"."""
+    svc, item = await _v1_item(name, request)
+    container, v = item["container"], item["version"]
+    if v["installing"]:
+        return item
+    if not v["supported"]:
+        raise HTTPException(409, f"Stowaway can't update {name}: {update_state(container)['detail']}")
+    if svc and svc.block_wake and svc.status != "running":
+        raise HTTPException(409, f"{name} is switched off (don't wake), so it can't be updated now")
+    if not svc and not item["running"]:
+        raise HTTPException(409, f"{name} isn't running, so it can't be updated")
+    await run_maintenance_now(container, update=True)
+    maint_update_only.add(container)
+    return (await _v1_item(name, request))[1]
 
 async def apply_https(force=False):
     await certmgr.ensure(force=force)

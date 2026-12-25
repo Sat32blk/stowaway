@@ -969,9 +969,9 @@ label.short { max-width: 300px; }
     </div>
 <div class="section" id="tokSection" data-p="ha">
       <h3>Home Assistant</h3>
-      <p class="hint" style="margin:0">Install the <b>Stowaway</b> integration from HACS, then enter this dashboard's address (<code id="haAddr"></code>) and a token from here. Every app gets switches, sensors and buttons.</p>
+      <p class="hint" style="margin:0">Install the <b>Stowaway</b> integration from HACS, then enter this dashboard's address (<code id="haAddr"></code>) and a token from here. Every app gets switches, sensors and an update button, and there's a dashboard card that shows them all.</p>
       <h3>API tokens</h3>
-      <p class="hint" style="margin:0">Home Assistant and scripts use a token instead of your password. A token can see and control apps (wake, sleep, keep awake, switch off, restart) but can't change settings or your account. It only works from your home network unless you allow the dashboard from outside.</p>
+      <p class="hint" style="margin:0">Home Assistant and scripts use a token instead of your password. A token can see and control apps (wake, sleep, keep awake, switch off, restart, update) but can't change settings or your account. It only works from your home network unless you allow the dashboard from outside.</p>
       <div id="tokList"></div>
       <div id="tokNew"></div>
       <div class="inline"><input id="tokName" placeholder="Name, e.g. Home Assistant" maxlength="60" style="flex:1;min-width:180px">
@@ -2408,7 +2408,7 @@ function renderManual() {
     h = `<div class="steps" style="list-style:none;padding:0">
       <div><b>All apps (JSON)</b><br><code>${esc(BASE)}/status</code></div>
       <div><b>Open / wake</b><br><code>${esc(link)}</code></div>
-      <div><b>API</b> · with a token (System Settings → Home Assistant): <code>GET ${esc(apiUrl)}</code>, <code>POST …/wake</code>, <code>…/sleep</code> <code>{"block": true}</code>, <code>…/block</code> <code>{"on": true}</code>, <code>…/keep-awake</code> <code>{"minutes": 60}</code>, <code>…/restart</code></div></div>`;
+      <div><b>API</b> · with a token (System Settings → Home Assistant): <code>GET ${esc(apiUrl)}</code>, <code>POST …/wake</code>, <code>…/sleep</code> <code>{"block": true}</code>, <code>…/block</code> <code>{"on": true}</code>, <code>…/keep-awake</code> <code>{"minutes": 60}</code>, <code>…/restart</code>, <code>…/update</code></div></div>`;
   }
   $('intBody').innerHTML = h;
 }
@@ -2430,7 +2430,10 @@ function renderHaTab() {
     ['Sleep mode', 'sensor', mode],
     ['CPU', 'sensor', run && s.stats ? `${s.stats.cpu}%` : '0%'],
     ['Memory', 'sensor', run && s.stats ? fmtMB(s.stats.mem) : '0 MB'],
+    ...((run && s.stats && s.stats.gpu) || []).map(g => [`${g.label} GPU`.trim(), 'sensor', g.pct == null ? 'unknown' : `${Math.round(g.pct)}%`]),
+    ['Busy', 'binary sensor: CPU, network or GPU use above this app\'s limits', run && s.busy ? 'On' : 'Off'],
     ['Last woken by', 'sensor', op.who || 'unknown'],
+    ['Update', 'update: installs a new version from Home Assistant', s.updates && s.updates.available ? 'Available' : 'Up to date'],
     ['Update ready', 'binary sensor', s.updates && s.updates.available ? 'On' : 'Off'],
   ];
   $('haList').className = 'dlist ents';

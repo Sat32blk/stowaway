@@ -383,7 +383,10 @@ The **Stowaway** integration for Home Assistant lives in its own repository (`st
 - an **Awake** switch to wake it or put it to sleep;
 - a **Keep awake** select (off, 30 minutes to 24 hours, or until released);
 - **Status**, **Sleep mode**, **CPU**, **Memory** and **Last woken by** sensors, matching the app list;
-- an **Update ready** sensor.
+- a sensor for each GPU it uses, and **Busy**, which is on while its CPU, network or GPU use is above its limits;
+- an **Update** entity that shows when a newer version is out and installs it, and an **Update ready** sensor.
+
+A **Stowaway card** for Home Assistant dashboards shows every app with its CPU, GPU and memory use, and wakes, sleeps and updates them.
 
 Apps added to or removed from Stowaway appear in or disappear from Home Assistant on their own. It also adds actions to keep an app awake, put it to sleep (optionally stopping visitors from waking it) and allow waking again.
 
@@ -418,6 +421,9 @@ A token can see and control apps, but can't change settings, the account or toke
 | `POST …/apps/<app>/power` `{"on": false}` | Wake or sleep in one endpoint (for Home Assistant's REST switch) |
 | `POST …/apps/<app>/keep-awake` `{"minutes": 60}` | Keep awake; `{"forever": true}`, or `{}` to release |
 | `POST …/apps/<app>/restart` | Restart it now (with its update setting) |
+| `POST …/apps/<app>/update` | Install a newer version now, if there is one. An app that was asleep goes back to sleep afterwards. Progress and the result are in the app's `version` |
+
+Besides its status, each app has `gpu` (use per GPU), `gpu_types` (which it has, also while asleep), `companions` (their CPU, memory and GPU use), `limits` (above which it counts as busy) and `version` (installed, latest, and how an update is going). Versions are the first 12 characters of the image's digest, because images have no version numbers that can be compared.
 
 ## Behavior notes
 
