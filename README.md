@@ -99,7 +99,7 @@ One list holds every container: the apps Stowaway manages first, then the rest. 
 | Column | Shows |
 |---|---|
 | **Sleep** | How it sleeps: *Sleeps after 10 min* or *Sleeps only when told*, *Awake while busy*, its awake hours, and *Kept awake* or *Won't wake when opened* when those are on. Apps Stowaway doesn't manage say *Not managed, always on*. |
-| **Updates** | *Update available* or *Up to date*, and whether auto-update is on (*Auto-update Sun 4:00 AM* at a scheduled restart, *Auto-update when it wakes*, or *Auto-update off*). |
+| **Updates** | *Update available* (click it to update the app and open it) or *Up to date*, and whether auto-update is on (*Auto-update Sun 4:00 AM* at a scheduled restart, *Auto-update when it wakes*, or *Auto-update off*). |
 | **Usage** | The app's CPU (100% = one core) and memory right now. Containers with a GPU also show how busy it is, by maker: *Intel GPU*, *NVIDIA GPU* or *AMD GPU*. |
 | **Last opened by** | What opened or woke it last, and when: a device (its network name if your router provides one, otherwise its browser and IP address), Home Assistant, another API client, the Wake button or its awake hours. Not tracked for apps Stowaway doesn't manage, since visits don't pass through it. |
 
@@ -149,6 +149,8 @@ If an app fails to start, the start page turns into an error page showing the re
 ## Updates
 
 **Update checks.** Stowaway asks the image's registry (e.g. Docker Hub) about a newer version of each app it manages once a day, without installing anything, and the app's panel shows **Update available** when there is one. Change how often (or turn it off) under the app's **Settings → Updates & restarts → Update checks**; **Check now** checks straight away. Apps Stowaway doesn't manage can have update checks too: set a number of hours in their Settings.
+
+**Click *Update available*** in the app list to update that app and open it. A new browser window shows the download and installation, then goes on to the app. An app that was asleep stays awake afterwards, so you can use it. If the new version doesn't work, the previous one is put back and the window says so; if the download fails, the app is left as it was. Works for containers Stowaway doesn't manage too, as long as they're running. If no window appears, allow pop-ups for the dashboard in your browser.
 
 **Update now** (on the *Update available* banner in that tab) installs it right away: the new version downloads while the app keeps running, then the container is swapped. An app that's asleep is started to check the new version works, then put back to sleep.
 

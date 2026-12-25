@@ -2273,6 +2273,7 @@ BUSY_RETRY = float(os.environ.get("MAINT_BUSY_RETRY", "600"))       # re-check a
 maint_state: dict[str, dict] = {}      # container -> live progress of a running job
 maint_queue: list[str] = []            # "Run now" requests, in order
 maint_force_update: set[str] = set()   # queued with "Update now": install a newer version even without a schedule
+maint_open: set[str] = set()              # ... of apps someone is waiting to open
 maint_wake = asyncio.Event()
 
 
@@ -2367,7 +2368,7 @@ async def maintain_update(name: str, svc: Service | None, info: dict, running: b
         new_image = await driver.pull(ref, lambda p: st.update(p))
     except Exception as e:
         msg = f"Couldn't download the new version ({e})."
-        if running:
+        if running and not st.get("open"):
             problem = await restart_now(name, st)
             return "failed", msg + (f" Restarted the current version, but {problem}." if problem
                                     else " Restarted the current version instead.")
@@ -2428,6 +2429,8 @@ async def maintain_update(name: str, svc: Service | None, info: dict, running: b
         svc.update_skip, svc.update_error = None, None
     mark_current(name)
     if not running:
+        if st.get("open"):
+            return "updated", "Updated to the newest version, then opened."
         # It was asleep: it was only started to make sure the new version works.
         if not (svc and forced(svc, time.time())[0]):
             await driver.stop(name)
@@ -2470,6 +2473,11 @@ async def maintain(name: str, sched: dict, st: dict):
     if upd:
         log.info("maintenance: updating %s to the newest %s", name, upd["ref"])
         return await maintain_update(name, svc, upd, running, st)
+    if st.get("open"):
+        # The button is only about updating: without a new version there's no reason to restart.
+        if note.startswith("Already"):
+            return "ok", note
+        return "failed", note
     log.info("maintenance: restarting %s", name)
     t0 = time.time()
     problem = await restart_now(name, st)
@@ -2478,20 +2486,33 @@ async def maintain(name: str, sched: dict, st: dict):
     return "ok", (f"Restarted ({time.time() - t0:.0f}s). " + note).strip()
 
 
-async def run_maintenance(name: str, manual: bool = False, force_update: bool = False):
+async def ready_to_open(svc: Service):
+    """After an update someone is waiting to open: its companions started and the app answering."""
+    usual = svc.start_duration
+    try:
+        await start_and_wait(svc)              # (starting a running container does nothing)
+    except Exception as e:
+        log.warning("%s was updated, but isn't answering yet: %s", svc.name, e)
+    finally:
+        svc.start_duration = usual             # this wasn't a real start: keep the estimate
+
+
+async def run_maintenance(name: str, manual: bool = False, force_update: bool = False, opening: bool = False):
     entry = maint_entry(name)
     sched = dict(entry.get("schedule") or {"update": False})
     if force_update:
         sched["update"] = True
     svc = reg.by_container(name)
     began = time.time()
-    st = maint_state[name] = {"phase": "starting", "pct": None, "since": began, "manual": manual}
+    st = maint_state[name] = {"phase": "starting", "pct": None, "since": began, "manual": manual, "open": opening}
     try:
         async with (svc.lock if svc else contextlib.nullcontext()):
             if svc:
                 svc.transition = "maintenance"
             try:
                 result, msg = await maintain(name, sched, st)
+                if opening and svc and result in ("updated", "ok"):
+                    await ready_to_open(svc)
             finally:
                 if svc:
                     svc.transition = None
@@ -2501,7 +2522,7 @@ async def run_maintenance(name: str, manual: bool = False, force_update: bool = 
                         svc.sample, svc.stats = None, None
                         if svc.status == "running":
                             svc.running_since = time.time()
-                            svc.last_activity = max(svc.last_activity, time.time() - 60)
+                            svc.last_activity = max(svc.last_activity, time.time() - (0 if opening else 60))
                             await resolve(svc)
     except Exception as e:
         log.exception("maintenance of %s failed", name)
@@ -2523,8 +2544,9 @@ def record(name: str, result: str, msg: str):
 async def maintenance_tick():
     while maint_queue:
         first = maint_queue[0]
-        await run_maintenance(first, manual=True, force_update=first in maint_force_update)
+        await run_maintenance(first, manual=True, force_update=first in maint_force_update, opening=first in maint_open)
         maint_force_update.discard(first)
+        maint_open.discard(first)
         maint_queue.pop(0)
     now, tz = time.time(), local_tz()
     for name, entry in list(reg.maintenance.items()):
@@ -3009,6 +3031,42 @@ async def dashboard(request: Request):
     gate(request)
     page = "index.html" if signed_in(request) else "login.html"
     return FileResponse(STATIC / page, headers=DASHBOARD_HEADERS)
+
+
+def web_address(host: str, name: str, info: dict | None) -> str | None:
+    """Where a browser opens a container's app: the same address as its name in the app list."""
+    svc = reg.by_container(name)
+    if svc:
+        if https_url(svc) and https_on() and reg.settings.get("cert_source") != "selfsigned":
+            return https_url(svc)
+        if svc.link_port:
+            return f"http{'s' if svc.https_link else ''}://{host}:{svc.link_port}"
+        return f"http://{svc.hosts[0]}" if svc.hosts else https_url(svc)
+    if not info or info["network_mode"] == "host":
+        return None
+    if info.get("macvlan_ip"):
+        return f"http://{info['macvlan_ip']}:{info['exposed'][0]}" if info["exposed"] else None
+    return f"http://{host}:{info['published'][min(info['published'])]}" if info["published"] else None
+
+
+@app.get(ADMIN + "/update/{name}")
+async def update_page(request: Request, name: str):
+    """The window that "Update available" opens: shows the update's progress, then goes on
+    to the app. It only watches; the button itself starts the update."""
+    gate(request)
+    if not signed_in(request):
+        return RedirectResponse(ADMIN, status_code=302, headers=DASHBOARD_HEADERS)
+    maint_target(name)
+    info = next((i for i in await driver.list() if i["name"] == name), None)
+    if not info and name not in maint_state:
+        raise HTTPException(404, f"no container named '{name}'")
+    svc = reg.by_container(name)
+    host, _, _ = split_host(request)
+    config = {"name": svc.name if svc else name, "style": "loading_name", "custom": "", "eta": None, "eta_total": 10,
+              "dashboard_url": ADMIN, "job_url": f"{ADMIN}/api/maintenance/{quote(name, safe='')}",
+              "open_url": web_address(host, name, info)}
+    blob = json.dumps(config).replace("<", "\\u003c")
+    return HTMLResponse(START_TEMPLATE.replace("__CONFIG__", blob), headers=DASHBOARD_HEADERS)
 
 
 @app.get(ADMIN + "/auth/state")
@@ -3529,6 +3587,15 @@ async def list_maintenance():
             "items": items}
 
 
+@admin.get("/api/maintenance/{name}")
+async def one_maintenance(name: str):
+    maint_target(name)
+    info = next((i for i in await driver.list() if i["name"] == name), None)
+    if not info and name not in maint_state:      # (it's briefly gone while an update swaps it)
+        raise HTTPException(404, f"no container named '{name}'")
+    return {"now": time.time(), **maint_item(name, info, time.time(), local_tz())}
+
+
 @admin.put("/api/maintenance/{name}")
 async def set_maintenance(name: str, body: MaintIn):
     maint_target(name)
@@ -3563,7 +3630,9 @@ async def delete_maintenance(name: str):
 
 
 @admin.post("/api/maintenance/{name}/run", status_code=202)
-async def run_maintenance_now(name: str, update: bool = False):
+async def run_maintenance_now(name: str, update: bool = False, open: bool = False):
+    """update: install a newer version if there is one. open: someone is about to open the
+    app, so leave it awake afterwards even if it was asleep."""
     maint_target(name)
     if name in maint_state or name in maint_queue:
         raise HTTPException(409, "already running or waiting its turn")
@@ -3571,6 +3640,8 @@ async def run_maintenance_now(name: str, update: bool = False):
         raise HTTPException(404, f"no container named '{name}'")
     if update:
         maint_force_update.add(name)
+    if open:
+        maint_open.add(name)
     maint_queue.append(name)
     maint_wake.set()
     return {"queued": True}

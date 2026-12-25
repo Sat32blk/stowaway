@@ -387,6 +387,10 @@ pre.snip { margin: 0; padding: 12px 14px; border-radius: 10px; font-size: 12px; 
 .chip.auto { background: var(--teal-bg); color: var(--teal); border-color: color-mix(in srgb, var(--teal) 30%, transparent); }
 .chip.off { background: transparent; color: var(--muted); font-weight: 500; }
 .chip.bad { background: var(--bad-bg); color: var(--bad); border-color: color-mix(in srgb, var(--bad) 30%, transparent); }
+button.chip, a.chip { font-family: inherit; line-height: inherit; text-decoration: none; cursor: pointer; }
+.chip.go:hover { background: color-mix(in srgb, var(--warn) 22%, var(--warn-bg)); border-color: var(--warn); }
+.chip.go:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chip.go svg:last-child:not(:first-child) { width: 12px; height: 12px; opacity: .75; }
 .chip.busy svg { animation: blink 1s ease-in-out infinite; }
 .use-row { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--muted); }
 .use-row b { color: var(--fg); font-variant-numeric: tabular-nums; font-weight: 650; }
@@ -1158,11 +1162,15 @@ function stateLabel(s) {
 function chip(cls, icon, text, title) {
   return `<span class="chip ${cls}"${title ? ` title="${esc(title)}"` : ''}>${icon}${esc(text)}</span>`;
 }
-function updateChips(u, managed) {
+const updPage = (name) => `/_stowaway/update/${encodeURIComponent(name)}`;
+/* name: the container; canUpdate: false for a stopped container Stowaway doesn't manage. */
+function updateChips(u, managed, name, canUpdate = true) {
   let a;
   if (!u) u = {};
-  if (u.installing) a = chip('upd busy', IC.down, 'Installing update…');
-  else if (u.available) a = chip('upd', IC.down, 'Update available');
+  if (u.installing) a = `<a class="chip upd busy go" href="${esc(updPage(name))}" target="_blank" rel="noopener" title="Show the progress in a new window">${IC.down}Installing update…</a>`;
+  else if (u.available) a = canUpdate
+    ? `<button type="button" class="chip upd go" data-act="update" data-n="${esc(name)}" title="Update ${esc(name)} now and open it in a new window">${IC.down}Update available${IC.ext}</button>`
+    : chip('upd', IC.down, 'Update available', 'It\'s stopped. Start it to update it.');
   else if (u.failed_before) a = chip('bad', IC.alert, 'Update failed last time');
   else if (u.status === 'current') a = chip('', IC.check, 'Up to date', u.checked_at ? `Checked ${agoText(u.checked_at)}` : '');
   else if (u.status === 'error') a = chip('off', IC.alert, 'Couldn\'t check', u.detail || '');
@@ -1298,7 +1306,7 @@ function svcPanel(s, c) {
     ${warn}
     <div class="app-cols">
       <div class="app-col"><span class="col-h">Sleep</span>${sl.join('')}</div>
-      <div class="app-col"><span class="col-h">Updates</span>${updateChips(s.updates, true)}</div>
+      <div class="app-col"><span class="col-h">Updates</span>${updateChips(s.updates, true, s.container)}</div>
       <div class="app-col"><span class="col-h">Usage</span>${usageHtml(usage, st, (c || {}).gpus)}</div>
       <div class="app-col"><span class="col-h">${op.label}</span>${op.who ? `<span class="opened">${op.icon}${esc(op.who)}</span>` : ''}<span class="opened-sub">${esc(op.sub)}</span></div>
     </div>
@@ -1322,7 +1330,7 @@ function ctrPanel(c) {
     </div>
     <div class="app-cols">
       <div class="app-col"><span class="col-h">Sleep</span>${chip('off', IC.off, run ? 'Not managed, always on' : 'Not managed')}${m && m.next_restart_text ? chip('', IC.auto, `Restarts ${m.next_restart_text}`) : ''}</div>
-      <div class="app-col"><span class="col-h">Updates</span>${updateChips(c.updates, false)}</div>
+      <div class="app-col"><span class="col-h">Updates</span>${updateChips(c.updates, false, c.name, run)}</div>
       <div class="app-col"><span class="col-h">Usage</span>${usageHtml(run ? c.usage : null, run ? 'running' : 'stopped', c.gpus)}</div>
       <div class="app-col"><span class="col-h">Last opened by</span><span class="opened-sub">Not tracked: Stowaway isn't in front of it</span></div>
     </div>
@@ -1353,6 +1361,7 @@ $('apps').addEventListener('click', async (e) => {
     const svc = services.find(s => s.name === name);
     return openApp('svc', containers.find(c => c.name === svc.container), svc);
   }
+  if (act === 'update') return updateAndOpen(name, b);
   b.disabled = true;
   try {
     if (act === 'retryupdate') await api(`/services/${encodeURIComponent(name)}/retry-update`, { method: 'POST' });
@@ -1361,6 +1370,23 @@ $('apps').addEventListener('click', async (e) => {
   } catch (err) { alert(err.message); }
   refresh();
 });
+
+/* "Update available": start the update and open a window that shows its progress, then the app. */
+async function updateAndOpen(name, b) {
+  const svc = services.find(s => s.container === name);
+  if (svc && svc.indicator === 'In Use' && !confirm(`${svc.name} is in use right now, and updating restarts it. Update it anyway?`)) return;
+  b.disabled = true;
+  const w = window.open('', '_blank');          // has to happen in the click itself, or browsers block it
+  try {
+    await api(`/maintenance/${encodeURIComponent(name)}/run?update=true&open=true`, { method: 'POST' });
+    if (w) { w.opener = null; w.location.replace(new URL(updPage(name), location.href).href); }
+    else alert(`Updating ${name}. Your browser blocked the new window; allow pop-ups for this page to have it open by itself next time.`);
+  } catch (err) {
+    if (w) w.close();
+    alert(err.message);
+  }
+  refresh(); refreshContainers();
+}
 
 async function refresh() {
   try {

@@ -158,7 +158,7 @@ a.btn, button:not(.primary) { background: rgb(255 255 255 / .12); border-color: 
 <main class="card" id="errorView" hidden>
   <div class="icon-bad">!</div>
   <h1 id="errTitle"></h1>
-  <p>Stowaway tried to start it but it didn't come up.</p>
+  <p id="errSub">Stowaway tried to start it but it didn't come up.</p>
   <div class="detail" id="errDetail"></div>
   <div class="buttons">
     <button class="primary" id="retry">Try again</button>
@@ -298,7 +298,60 @@ async function poll() {
   setTimeout(poll, 1000);
 }
 
-if (C.preview) {
+/* The window "Update available" opens on the dashboard: follow the update, then open the app. */
+const PHASES = { 'checking for updates': ['Checking', 'Looking for the newest version…'],
+  installing: ['Installing', 'Installing the new version…'], starting: ['Starting', 'Starting the new version…'],
+  checking: ['Testing', 'Making sure the new version works…'], restarting: ['Restarting', 'Restarting it…'],
+  'rolling back': ['Going back', "The new version didn't work. Putting the previous one back…"] };
+function openApp() { location.replace(C.open_url); }
+function jobMessage(title, sub, detail, bad) {
+  done = true;
+  $('updView').hidden = $('startView').hidden = true;
+  $('errorView').hidden = false;
+  document.title = title;
+  $('errTitle').textContent = title;
+  $('errSub').textContent = sub;
+  $('errDetail').textContent = detail || '';
+  $('errDetail').hidden = !detail;
+  document.querySelector('#errorView .icon-bad').hidden = !bad;
+  $('retry').textContent = `Open ${name}`;
+  $('retry').hidden = !C.open_url;
+  $('retry').onclick = openApp;
+}
+async function followJob() {
+  try {
+    const r = await fetch(C.job_url, { cache: 'no-store' });
+    if (r.status === 401) { location.href = C.dashboard_url; return; }
+    if (r.status === 404) return jobMessage(`${name} is gone`, 'There is no container with this name any more.', '', true);
+    const d = await r.json(), p = d.progress, last = d.last;
+    if (p || d.queued) {
+      const loading = p && ['downloading', 'unpacking'].includes(p.phase);
+      if (loading) showUpdate(p);
+      else {
+        const t = !p ? ['Waiting', 'Waiting for another update or restart to finish…']
+          : p.phase === 'starting' && !followJob.loaded ? ['Starting', 'Starting the update…'] : PHASES[p.phase];
+        showUpdate({ phase: 'installing', pct: followJob.loaded ? 100 : 0 });
+        if (t) { $('updPhase').textContent = t[0]; $('updSub').textContent = t[1]; }
+        $('updPct').textContent = '';
+      }
+      followJob.loaded ||= loading;
+      setTimeout(followJob, 700); return;
+    }
+    const recent = last && last.manual && d.now - last.at - last.took < 600;
+    if (!recent || last.result === 'updated' || last.result === 'ok') {
+      if (C.open_url) return openApp();
+      return jobMessage(recent ? `${name} is up to date` : name, 'It has no web page to open, so you can close this window.', recent ? '' : 'No update is running.');
+    }
+    return jobMessage(`${name} wasn't updated`, last.result === 'rolled_back' ? 'The version it had before was put back.' : 'It stays on the version it has.', last.message, true);
+  } catch {}
+  setTimeout(followJob, 1500);
+}
+
+if (C.job_url) {
+  showUpdate({ phase: 'installing', pct: 0 });
+  $('updPhase').textContent = 'Starting'; $('updSub').textContent = 'Starting the update…'; $('updPct').textContent = '';
+  followJob();
+} else if (C.preview) {
   $('previewTag').hidden = false;
   if (C.preview === 'error') showError(C.error);
   else if (C.blocked) showOff();
